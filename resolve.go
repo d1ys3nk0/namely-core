@@ -385,11 +385,6 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		for _, route := range p.Routes {
 			if _, ok := routeMatch(route.Domain, name); ok {
 				matched = true
-				for _, network := range p.Networks {
-					if _, ok := route.Via[network.Name]; !ok {
-						diag.event(network.Name, "not_mapped")
-					}
-				}
 				if len(route.Via) == 0 {
 					diag.event(publicSource, "empty_mapping")
 				}
@@ -412,7 +407,13 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			return result, err
 		}
 	}
+	networkIndex := 0
 	for _, c := range candidates {
+		for networkIndex < len(p.Networks) && p.Networks[networkIndex].Name != c.Network {
+			diag.event(p.Networks[networkIndex].Name, "not_mapped")
+			networkIndex++
+		}
+		networkIndex++
 		if selected != "" && selected != c.Network {
 			diag.event(c.Network, "lease_skipped")
 			continue
@@ -541,6 +542,12 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			return result, nil
 		}
 	}
+	if diag != nil && diagnosticRule(p, name) != "" {
+		for networkIndex < len(p.Networks) {
+			diag.event(p.Networks[networkIndex].Name, "not_mapped")
+			networkIndex++
+		}
+	}
 	if selected != "" && selected != publicSource {
 		return result, nil
 	}
@@ -619,9 +626,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		diag.event(publicSource, cause)
 		return result, nil
 	}
-	if reply.Rcode == dns.RcodeNameError {
-		diag.event(publicSource, "nxdomain")
-	} else if reply.Rcode != dns.RcodeSuccess {
+	if reply.Rcode != dns.RcodeNameError && reply.Rcode != dns.RcodeSuccess {
 		diag.event(publicSource, "upstream_failure")
 	}
 	result.Rcode = reply.Rcode
@@ -664,7 +669,9 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			}
 		}
 	}
-	if reply.Rcode == dns.RcodeSuccess && err == nil {
+	if err == nil && result.Rcode == dns.RcodeNameError {
+		diag.event(publicSource, "nxdomain")
+	} else if result.Rcode == dns.RcodeSuccess && err == nil {
 		if len(result.Addresses) == 0 {
 			diag.event(publicSource, "nodata")
 		} else {

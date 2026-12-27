@@ -157,3 +157,46 @@ func TestExplanationShowsReusedPublicLease(t *testing.T) {
 		t.Fatalf("missing public lease decision: %+v", d)
 	}
 }
+
+func TestExplanationPublicAliasNXDOMAIN(t *testing.T) {
+	endpoint, iface := cacheFixture(t, func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		reply := dnsutil.SetReply(q)
+		if q.Question[0].Header().Name == "alias.example.test." {
+			reply.Answer = []dns.RR{&dns.CNAME{Hdr: dns.Header{Name: "alias.example.test.", Class: dns.ClassINET, TTL: 30}, CNAME: rdata.CNAME{Target: "missing.example.test."}}}
+		} else {
+			reply.Rcode = dns.RcodeNameError
+		}
+		_ = reply.Pack()
+		_, _ = io.Copy(w, reply)
+	})
+	r := NewResolver(cacheProfile(t), ResolveOptions{PublicEndpoint: endpoint, PublicInterface: iface})
+	result, d, err := r.ResolveWithDiagnostics(context.Background(), "alias.example.test", dns.TypeA)
+	if err != nil || result.Rcode != dns.RcodeNameError {
+		t.Fatalf("result %+v: %v", result, err)
+	}
+	for _, e := range d.Events {
+		if e.Public && e.Cause == "nodata" {
+			t.Fatalf("incorrect nodata: %+v", d)
+		}
+		if e.Public && e.Cause == "nxdomain" {
+			return
+		}
+	}
+	t.Fatalf("missing nxdomain: %+v", d)
+}
+
+func TestExplanationEventsFollowNetworkOrder(t *testing.T) {
+	endpoint, iface := cacheFixture(t, func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) { cacheReply(w, q, dns.RcodeNameError, 30) })
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks:\n  - name: first\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8]\n  - name: second\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8]\nroutes:\n  - domain: '*.example.test'\n    via: {first: '*.internal.test'}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": endpoint}, PublicEndpoint: endpoint, PublicInterface: iface})
+	_, d, err := r.ResolveWithDiagnostics(context.Background(), "app.example.test", dns.TypeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Events) < 2 || d.Events[0].Network != "first" || d.Events[0].Cause != "identity_failure" || d.Events[1].Network != "second" || d.Events[1].Cause != "not_mapped" {
+		t.Fatalf("incorrect order: %+v", d)
+	}
+}
