@@ -43,3 +43,32 @@ func TestRouteBoundariesAndDiagnostics(t *testing.T) {
 		t.Fatalf("%+v %v", got, err)
 	}
 }
+
+func TestRejectsOversizedExpandedTarget(t *testing.T) {
+	p, err := ParseProfile(strings.NewReader(validProfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63)
+	p.Routes[1].Via["lan"] = "*." + suffix
+	if err := p.validate(); err == nil {
+		t.Fatal("oversized expansion accepted")
+	}
+}
+
+func TestViaOrderAndGeneratedTargetAreNotRecursive(t *testing.T) {
+	p, err := ParseProfile(strings.NewReader(validProfile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routes = append([]Route{{Domain: "*.lan.example.test", Via: map[string]string{}}}, p.Routes...)
+	first, err := p.MatchRoute("host.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routes[2].Via = map[string]string{"tunnel": "*.tunnel.example.test", "lan": "*.lan.example.test"}
+	second, err := p.MatchRoute("host.example.test")
+	if err != nil || !reflect.DeepEqual(first, second) || len(second) != 2 || second[0].Target != "host.lan.example.test" {
+		t.Fatalf("%+v %+v %v", first, second, err)
+	}
+}

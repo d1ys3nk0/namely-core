@@ -114,6 +114,17 @@ func (p Profile) validate() error {
 			if !validDomain(target, true) || (strings.HasPrefix(target, "*.") && !strings.HasPrefix(r.Domain, "*.")) {
 				return fmt.Errorf("route %q: invalid or unbound rewrite %q", r.Domain, target)
 			}
+			if strings.HasPrefix(target, "*.") {
+				sourceSuffix := strings.TrimSuffix(r.Domain, ".")[1:]
+				targetSuffix := strings.TrimSuffix(target, ".")[1:]
+				maxCapture := 253 - len(sourceSuffix)
+				if maxCapture > 63 {
+					maxCapture = 63
+				}
+				if maxCapture < 1 || maxCapture+len(targetSuffix) > 253 {
+					return fmt.Errorf("route %q: rewrite %q can exceed DNS name length", r.Domain, target)
+				}
+			}
 		}
 	}
 	return nil
