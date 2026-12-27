@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"codeberg.org/miekg/dns"
@@ -25,6 +26,8 @@ type ResolveOptions struct {
 	PublicBootstrap  string
 	Roots            *x509.CertPool
 	Timeout          time.Duration
+	// Clock supplies the current time for leases and cache expiry. Nil uses time.Now.
+	Clock func() time.Time
 }
 
 // Resolution contains the response code and addresses under the original canonical name.
@@ -39,69 +42,191 @@ type Resolution struct {
 	AuthenticatedData bool
 }
 
-// Resolver retains a short-lived source choice for related questions. It does not cache answers.
+// Resolver retains bounded answers and source choices for related questions.
 type Resolver struct {
 	profile Profile
 	options ResolveOptions
-	gate    chan struct{}
+	mu      sync.Mutex
 	choices map[string]sourceChoice
+	cache   map[cacheKey]cacheEntry
+	flights map[string]*lookupFlight
 }
 type sourceChoice struct {
 	source  string
 	expires time.Time
 }
+type cacheKey struct {
+	name  string
+	qtype uint16
+}
+type cacheEntry struct {
+	result  Resolution
+	expires time.Time
+	source  string
+}
+type lookupFlight struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	key     cacheKey
+	result  Resolution
+	err     error
+}
 
 const sourceLease = time.Second
 const maxSourceChoices = 1024
+const maxCacheEntries = 1024
 const publicSource = "\x00public"
 
 // NewResolver constructs an independent resolver. The profile and options must not be mutated while in use.
 func NewResolver(p Profile, opts ResolveOptions) *Resolver {
-	return &Resolver{profile: p, options: opts, gate: make(chan struct{}, 1), choices: make(map[string]sourceChoice)}
+	return &Resolver{profile: p, options: opts, choices: make(map[string]sourceChoice), cache: make(map[cacheKey]cacheEntry), flights: make(map[string]*lookupFlight)}
+}
+func (r *Resolver) now() time.Time {
+	if r.options.Clock != nil {
+		return r.options.Clock()
+	}
+	return time.Now()
+}
+func cloneResolution(v Resolution) Resolution {
+	v.Addresses = append([]netip.Addr(nil), v.Addresses...)
+	return v
 }
 
-// Resolve keeps both address families on the same recently selected source.
+// Resolve keeps address families on the same selected source during its lease.
 func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Resolution, error) {
-	select {
-	case r.gate <- struct{}{}:
-		defer func() { <-r.gate }()
-	case <-ctx.Done():
-		return Resolution{}, ctx.Err()
-	}
-	if err := ctx.Err(); err != nil {
-		return Resolution{}, err
-	}
-	key := canonical(name)
-	now := time.Now()
-	choice := r.choices[key]
-	if !now.Before(choice.expires) {
-		delete(r.choices, key)
-		choice = sourceChoice{}
-	}
-	var source string
-	result, err := resolve(ctx, r.profile, name, qtype, r.options, choice.source, &source)
-	if err == nil && source != "" && choice.source == "" {
-		if len(r.choices) >= maxSourceChoices {
-			var oldest string
-			var expiry time.Time
-			for k, v := range r.choices {
-				if expiry.IsZero() || v.expires.Before(expiry) {
-					oldest, expiry = k, v.expires
+	key := cacheKey{canonical(name), qtype}
+	for {
+		if err := ctx.Err(); err != nil {
+			return Resolution{}, err
+		}
+		r.mu.Lock()
+		now := r.now()
+		choice := r.choices[key.name]
+		if !now.Before(choice.expires) {
+			delete(r.choices, key.name)
+			choice = sourceChoice{}
+		}
+		if entry, ok := r.cache[key]; ok {
+			if now.Before(entry.expires) && choice.source == entry.source && choice.source != "" {
+				value := cloneResolution(entry.result)
+				remaining := entry.expires.Sub(now)
+				if len(value.Addresses) > 0 {
+					value.TTL = remaining
+				} else {
+					value.NegativeTTL = remaining
+				}
+				r.mu.Unlock()
+				return value, nil
+			}
+			delete(r.cache, key)
+		}
+		if f := r.flights[key.name]; f != nil {
+			f.waiters++
+			r.mu.Unlock()
+			select {
+			case <-f.done:
+				if f.key == key {
+					return cloneResolution(f.result), f.err
+				}
+			case <-ctx.Done():
+				r.mu.Lock()
+				f.waiters--
+				if f.waiters == 0 {
+					f.cancel()
+					if r.flights[key.name] == f {
+						delete(r.flights, key.name)
+					}
+				}
+				r.mu.Unlock()
+				return Resolution{}, ctx.Err()
+			}
+			continue
+		}
+		call, cancel := context.WithCancel(context.Background())
+		f := &lookupFlight{done: make(chan struct{}), cancel: cancel, waiters: 1, key: key}
+		r.flights[key.name] = f
+		r.mu.Unlock()
+		go func() {
+			var source string
+			limit := sourceLease
+			result, err := resolve(call, r.profile, name, qtype, r.options, choice.source, &source, &limit)
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			defer close(f.done)
+			defer cancel()
+			if r.flights[key.name] == f {
+				delete(r.flights, key.name)
+			}
+			if err != nil || call.Err() != nil {
+				f.result, f.err = cloneResolution(result), err
+				return
+			}
+			now := r.now()
+			if choice.source == "" && source != "" && limit > 0 {
+				if len(r.choices) >= maxSourceChoices {
+					for k := range r.choices {
+						delete(r.choices, k)
+						break
+					}
+				}
+				choice = sourceChoice{source: source, expires: now.Add(limit)}
+				r.choices[key.name] = choice
+			}
+			ttl := result.NegativeTTL
+			valid := result.HasNegativeTTL && (result.Rcode == dns.RcodeNameError || result.Rcode == dns.RcodeSuccess && len(result.Addresses) == 0)
+			if result.Rcode == dns.RcodeSuccess && len(result.Addresses) > 0 {
+				ttl = result.TTL
+				valid = result.HasTTL
+			}
+			if remaining := choice.expires.Sub(now); ttl > remaining {
+				ttl = remaining
+			}
+			if result.HasTTL && result.TTL > choice.expires.Sub(now) && source != "" {
+				result.TTL = max(0, choice.expires.Sub(now))
+			}
+			if result.HasNegativeTTL && result.NegativeTTL > choice.expires.Sub(now) && source != "" {
+				result.NegativeTTL = max(0, choice.expires.Sub(now))
+			}
+			f.result, f.err = cloneResolution(result), err
+			if valid && ttl > 0 && source != "" && source == choice.source {
+				if len(r.cache) >= maxCacheEntries {
+					for k := range r.cache {
+						delete(r.cache, k)
+						break
+					}
+				}
+				r.cache[key] = cacheEntry{cloneResolution(result), now.Add(ttl), source}
+			}
+		}()
+		select {
+		case <-f.done: // A zero-TTL or transient response must still be returned to its requester.
+			// Results not admitted to cache are delivered by the flight.
+			r.mu.Lock()
+			result, err := f.result, f.err
+			r.mu.Unlock()
+			return result, err
+		case <-ctx.Done():
+			r.mu.Lock()
+			f.waiters--
+			if f.waiters == 0 {
+				f.cancel()
+				if r.flights[key.name] == f {
+					delete(r.flights, key.name)
 				}
 			}
-			delete(r.choices, oldest)
+			r.mu.Unlock()
+			return Resolution{}, ctx.Err()
 		}
-		r.choices[key] = sourceChoice{source: source, expires: time.Now().Add(sourceLease)}
 	}
-	return result, err
 }
 
 // Resolve selects one configured route and resolves an A or AAAA question.
 func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions) (Resolution, error) {
-	return resolve(ctx, p, name, qtype, opts, "", nil)
+	return resolve(ctx, p, name, qtype, opts, "", nil, nil)
 }
 
-func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions, selected string, source *string) (Resolution, error) {
+func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions, selected string, source *string, limit *time.Duration) (Resolution, error) {
 	candidates, err := p.MatchRoute(name)
 	if err != nil {
 		return Resolution{}, err
@@ -163,9 +288,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			if e != nil || reply.Rcode != dns.RcodeSuccess && reply.Rcode != dns.RcodeNameError {
 				return result, nil
 			}
-			if reply.Rcode == dns.RcodeNameError && len(reply.Answer) == 0 && selected == "" {
-				break
-			}
+
 			follow := func(target string) (*dns.Msg, error) {
 				call, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
@@ -182,6 +305,13 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 				return result, nil
 			}
 			if code == dns.RcodeNameError && selected == "" {
+				if limit != nil {
+					if !result.HasNegativeTTL {
+						*limit = 0
+					} else if result.NegativeTTL < *limit {
+						*limit = result.NegativeTTL
+					}
+				}
 				result = Resolution{Name: name, Rcode: dns.RcodeServerFailure}
 				break
 			}
