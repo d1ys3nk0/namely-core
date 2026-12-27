@@ -214,7 +214,7 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 		case <-f.done: // A zero-TTL or transient response must still be returned to its requester.
 			// Results not admitted to cache are delivered by the flight.
 			r.mu.Lock()
-			result, err := f.result, f.err
+			result, err := cloneResolution(f.result), f.err
 			r.mu.Unlock()
 			return result, err
 		case <-ctx.Done():

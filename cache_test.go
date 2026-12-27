@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -390,5 +391,67 @@ func TestExpiredSelectionIsReevaluatedAfterSlowLookup(t *testing.T) {
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("expired in-flight selection was not reevaluated: %d calls", calls.Load())
+	}
+}
+
+func TestCoalescedResultsAreIndependent(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	endpoint, iface := cacheFixture(t, func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		entered <- struct{}{}
+		<-release
+		cacheReply(w, q, dns.RcodeSuccess, 30)
+	})
+	r := NewResolver(cacheProfile(t), ResolveOptions{PublicEndpoint: endpoint, PublicInterface: iface})
+	const count = 200
+	initial := make(chan Resolution, 1)
+	results := make(chan Resolution, count)
+	go func() { v, _ := r.Resolve(context.Background(), "shared.example.test", dns.TypeA); initial <- v }()
+	<-entered
+	for i := 0; i < count; i++ {
+		go func() { v, _ := r.Resolve(context.Background(), "shared.example.test", dns.TypeA); results <- v }()
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		r.mu.Lock()
+		f := r.flights["shared.example.test"]
+		joined := f != nil && f.waiters == count+1
+		r.mu.Unlock()
+		if joined {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("callers did not join")
+		}
+		runtime.Gosched()
+	}
+	close(release)
+	first := <-initial
+	stop := make(chan struct{})
+	var writer sync.WaitGroup
+	writer.Add(1)
+	go func() {
+		defer writer.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				first.Addresses[0] = netip.MustParseAddr("1.1.1.1")
+			}
+		}
+	}()
+	bad := false
+	for i := 0; i < count; i++ {
+		v := <-results
+		if len(v.Addresses) != 1 || v.Addresses[0] != netip.MustParseAddr("8.8.8.8") {
+			bad = true
+		}
+	}
+	close(stop)
+	writer.Wait()
+	if bad {
+		t.Fatal("a coalesced result was changed by another caller")
 	}
 }
