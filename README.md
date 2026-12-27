@@ -57,3 +57,9 @@ Build `go build -o namely ./cmd/namely` and run `namely version`, `namely valida
 An embedding executable can call `cli.Run` with its own version string, or `cli.RunWithOptions` to provide transient resolver options. Version output reports the executable and Core module versions when Go build metadata is available. `NewResolver` provides independent state; `ListenResolver` accepts a resolver so UDP and TCP can share it. Close the returned servers when done. The older `Lookup` and `Listen` functions are retained as experimental proof interfaces.
 
 Version 1 YAML is validated strictly; unsupported versions and unknown fields fail validation. CLI syntax, output, and Go APIs are experimental and do not yet promise backwards compatibility. The server synthesizes answers under the requested name, clears authenticated-data assertions, and emits negative TTL metadata when available. It does not validate DNSSEC.
+
+## Synthetic performance fixture
+
+Run `go test -run '^TestSyntheticPerformance$' -count=1 -v` to measure a loopback UDP fixture with a fixed clock and one A record. The cold sample invalidates resolver state before each of 100 queries; the warm sample repeats the cached query 1,000 times. Allocation probes use `testing.AllocsPerRun` (including invalidation in the cold probe). Results depend on hardware, operating system and load, and are not a production latency or resource guarantee.
+
+A baseline on Darwin arm64, Apple M4 Pro, Go 1.27.5 measured cold p50 191.25 µs and p95 340.833 µs, warm p50 84 ns and p95 125 ns, and 606 cold and 2 warm allocations per operation. The cold sample sent 100 upstream requests and the warm sample sent none. The cold allocation probe sent 101 requests, including its warm-up iteration. This fixture does not measure idle CPU or memory footprint.
