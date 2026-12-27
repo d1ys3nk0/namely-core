@@ -51,14 +51,9 @@ func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 	}
 	interfaces := opts.Interfaces
 	if interfaces == nil {
-		all, e := net.Interfaces()
-		if e != nil {
-			return result, e
-		}
-		for _, i := range all {
-			if i.Flags&net.FlagUp != 0 {
-				interfaces = append(interfaces, i.Name)
-			}
+		interfaces, err = candidateInterfaces()
+		if err != nil {
+			return result, err
 		}
 	}
 	for _, c := range candidates {
@@ -77,7 +72,11 @@ func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		if v := opts.NetworkEndpoints[n.Name]; v != "" {
 			endpoint = v
 		}
-		for _, iface := range interfaces {
+		eligible, e := identityInterfaces(n, addr, interfaces)
+		if e != nil {
+			continue
+		}
+		for _, iface := range eligible {
 			query := dnsutil.SetQuestion(new(dns.Msg), c.Target+".", qtype)
 			call, cancel := context.WithTimeout(ctx, timeout)
 			reply, confirmed, e := exchangeNetwork(call, n, endpoint, iface, query)
@@ -199,4 +198,41 @@ func privateAddresses(reply *dns.Msg, n Network, iface string, qtype uint16) ([]
 		}
 	}
 	return addresses, nil
+}
+
+// candidateInterfaces reads interface state without sending network traffic.
+func candidateInterfaces() ([]string, error) {
+	all, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, i := range all {
+		if i.Flags&net.FlagUp != 0 {
+			names = append(names, i.Name)
+		}
+	}
+	return names, nil
+}
+
+// DNS identity must only be sent on the interface selected for its resolver.
+// Gateway identity remains scoped to each candidate because a VPN may change the default route.
+func identityInterfaces(n Network, resolver netip.Addr, candidates []string) ([]string, error) {
+	if n.Identity.DNSRecord == nil {
+		return candidates, nil
+	}
+	index, err := routeInterface(resolver)
+	if err != nil {
+		return nil, err
+	}
+	iface, err := net.InterfaceByIndex(index)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range candidates {
+		if name == iface.Name {
+			return []string{name}, nil
+		}
+	}
+	return nil, nil
 }

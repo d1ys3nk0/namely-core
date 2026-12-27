@@ -199,3 +199,86 @@ func TestResolvePublicDoH(t *testing.T) {
 		t.Fatalf("query %q", q)
 	}
 }
+
+func TestDNSIdentityUsesOnlyResolverRouteInterface(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("route lookup unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	got, err := identityInterfaces(Network{Identity: Identity{DNSRecord: &DNSRecord{}}}, netip.MustParseAddr("127.0.0.1"), []string{"namely-no-such-interface", iface})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != iface {
+		t.Fatalf("interfaces %v", got)
+	}
+	discovered, err := candidateInterfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = identityInterfaces(Network{Identity: Identity{DNSRecord: &DNSRecord{}}}, netip.MustParseAddr("127.0.0.1"), discovered)
+	if err != nil || len(got) != 1 || got[0] != iface {
+		t.Fatalf("discovered %v, %v", got, err)
+	}
+}
+
+func TestStoppedApplicationDoesNotChangeResolution(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	app, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var queries []string
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		name := q.Question[0].Header().Name
+		mu.Lock()
+		queries = append(queries, name)
+		mu.Unlock()
+		address := "127.0.0.1"
+		if name == "control.test." {
+			address = "127.0.0.7"
+		}
+		reply := dnsutil.SetReply(q)
+		reply.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 1}, A: rdata.A{Addr: netip.MustParseAddr(address)}}}
+		_ = reply.Pack()
+		_, _ = io.Copy(w, reply)
+	})}
+	go srv.ListenAndServe()
+	defer srv.Shutdown(context.Background())
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks:\n  - name: local\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8]\nroutes:\n  - domain: '*.example.test'\n    via: {local: '*.private.test'}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ResolveOptions{NetworkEndpoints: map[string]string{"local": pc.LocalAddr().String()}, Timeout: time.Second}
+	before, err := Resolve(context.Background(), p, "app.example.test", dns.TypeA, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := Resolve(context.Background(), p, "app.example.test", dns.TypeA, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Rcode != dns.RcodeSuccess || after.Rcode != dns.RcodeSuccess || len(before.Addresses) != 1 || len(after.Addresses) != 1 || before.Addresses[0] != netip.MustParseAddr("127.0.0.1") || after.Addresses[0] != before.Addresses[0] {
+		t.Fatalf("before %+v, after %+v", before, after)
+	}
+	mu.Lock()
+	got := strings.Join(queries, ",")
+	mu.Unlock()
+	if got != "control.test.,app.private.test.,control.test.,app.private.test." {
+		t.Fatalf("queries %s", got)
+	}
+}
