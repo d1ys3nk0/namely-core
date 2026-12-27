@@ -10,9 +10,10 @@ import (
 )
 
 var version = "development"
+var revision = "unknown"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	os.Exit(cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr, version))
+	os.Exit(cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr, version+" (revision "+revision+")"))
 }

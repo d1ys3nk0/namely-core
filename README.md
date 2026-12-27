@@ -69,3 +69,26 @@ A baseline on Darwin arm64, Apple M4 Pro, Go 1.27.5 measured cold p50 191.25 µs
 `Resolver.ResolveWithDiagnostics` returns the normal resolution, an explanation and an error. The explanation reports the first matching route pattern (empty if none), selected network (`public` for the public resolver, distinguished from a network of that name by `SelectedPublic`), cache state (`miss`, `hit` or `joined`), remaining source lease and ordered decision events. A cache hit reports the cached result kind rather than replaying the original lookup's events. A joined request receives an independent copy of the shared lookup's events. A zero lease means no reusable selection remains. On cancellation or invalidation an explanation may be incomplete.
 
 Each event also has a `Public` flag to distinguish the public resolver. Event causes include `not_mapped`, `lease_skipped`, `lease_selected`, `interface_unavailable`, `identity_failure`, `identity_timeout`, `nxdomain`, `nodata`, `answer`, `timeout`, `upstream_error`, `upstream_failure`, `range_violation`, `route_error`, `invalid_response`, `no_matching_rule`, `empty_mapping` and `fallback`. Identity checks establish eligibility, not cryptographic authentication. The explanation contains configured rule and network names but no query name, endpoint, identity value or raw error; treat configuration labels as potentially sensitive. Diagnostics are returned only to the caller and no query history is retained. In-flight decision data is discarded after the shared request finishes and is not retained with cache entries.
+
+## Release candidates
+
+Release archives contain the CLI for Darwin and Linux on amd64 and arm64,
+this project's license, dependency licenses and notices, and build information.
+They are unsigned and are not notarized. SHA256SUMS detects accidental changes;
+it does not authenticate the publisher. Release candidates are experimental;
+stable release requires separate macOS and VPN qualification.
+
+To rehearse locally from a clean checkout, run `scripts/release_test.sh` and
+`scripts/release.sh build v0.1.0-rc.1 /tmp/namely-core-rc`. The version command
+reports the version and source revision; BUILD-INFO records both as well.
+Verify the checksums with `cd /tmp/namely-core-rc && shasum -a 256 -c SHA256SUMS`.
+Use a fresh output directory for each rehearsal.
+
+Publication requires separate approval. Once approved, verify the candidate
+commit and that the semantic version tag is unused, then create and push that
+exact tag. The release workflow checks the tag before building and publishing;
+a branch dispatch cannot publish. A release candidate is marked prerelease.
+No signing or notarization is performed. If a release is faulty, stop adoption,
+restore the previously approved binary or remove the CLI, and separately
+authorize any public release withdrawal or replacement. Never move an existing
+tag; issue a new version after correcting and reviewing the candidate.

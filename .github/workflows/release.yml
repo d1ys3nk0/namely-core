@@ -1,0 +1,31 @@
+---
+
+name: Release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check publication ref
+        run: scripts/release.sh check-tag "$GITHUB_REF"
+      - name: Build archives
+        run: scripts/release.sh build "$GITHUB_REF_NAME" "$RUNNER_TEMP/namely-release"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/namely-release/* --verify-tag --generate-notes --prerelease

@@ -92,3 +92,15 @@ func TestExecutableServeAndSignal(t *testing.T) {
 		t.Fatal("serve did not exit after SIGTERM")
 	}
 }
+
+func TestExecutableVersionIncludesRevision(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "namely")
+	build := exec.Command("go", "build", "-ldflags", "-X main.version=v0.1.0-rc.1 -X main.revision=abc123", "-o", binary, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	out, err := exec.Command(binary, "version").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "v0.1.0-rc.1") || !strings.Contains(string(out), "abc123") {
+		t.Fatalf("version: %q, error: %v", out, err)
+	}
+}
