@@ -13,13 +13,13 @@ import (
 	"codeberg.org/miekg/dns/dnsutil"
 )
 
-func Lookup(ctx context.Context, server, name, source string) (netip.Addr, error) {
-	ip := net.ParseIP(source)
-	if ip == nil {
-		return netip.Addr{}, fmt.Errorf("invalid source address")
+func Lookup(ctx context.Context, server, name, ifaceName string) (netip.Addr, error) {
+	iface, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("interface %q: %w", ifaceName, err)
 	}
-	dialer := &net.Dialer{LocalAddr: &net.UDPAddr{IP: ip}}
-	conn, err := dialer.DialContext(ctx, "udp", server)
+	dialer := &net.Dialer{Control: interfaceControl(iface)}
+	conn, err := dialer.DialContext(ctx, "udp4", server)
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -60,10 +60,10 @@ func (s *Server) Close() error {
 	}
 }
 
-func Listen(network, address, upstream, source string) (*Server, error) {
+func Listen(network, address, upstream, ifaceName string) (*Server, error) {
 	srv := &dns.Server{Handler: dns.HandlerFunc(func(ctx context.Context, w dns.ResponseWriter, q *dns.Msg) {
 		m := dnsutil.SetReply(q)
-		addr, err := Lookup(ctx, upstream, q.Question[0].Header().Name, source)
+		addr, err := Lookup(ctx, upstream, q.Question[0].Header().Name, ifaceName)
 		if err != nil {
 			m.Rcode = dns.RcodeServerFailure
 		} else {
