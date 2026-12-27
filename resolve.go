@@ -29,9 +29,14 @@ type ResolveOptions struct {
 
 // Resolution contains the response code and addresses under the original canonical name.
 type Resolution struct {
-	Name      string
-	Rcode     uint16
-	Addresses []netip.Addr
+	Name              string
+	Rcode             uint16
+	Addresses         []netip.Addr
+	TTL               time.Duration
+	HasTTL            bool
+	NegativeTTL       time.Duration
+	HasNegativeTTL    bool
+	AuthenticatedData bool
 }
 
 // Resolver retains a short-lived source choice for related questions. It does not cache answers.
@@ -158,14 +163,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			if e != nil || reply.Rcode != dns.RcodeSuccess && reply.Rcode != dns.RcodeNameError {
 				return result, nil
 			}
-			if reply.Rcode == dns.RcodeNameError {
-				if len(reply.Answer) != 0 {
-					return result, nil
-				}
-				if selected != "" {
-					result.Rcode = dns.RcodeNameError
-					return result, nil
-				}
+			if reply.Rcode == dns.RcodeNameError && len(reply.Answer) == 0 && selected == "" {
 				break
 			}
 			follow := func(target string) (*dns.Msg, error) {
@@ -179,7 +177,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 				}
 				return VerifyEgress(addr, iface)
 			}
-			addresses, code, e := resolveAnswerChain(reply, qtype, follow, check)
+			addresses, code, e := resolveAnswerChain(reply, qtype, follow, check, &result)
 			if e != nil {
 				return result, nil
 			}
@@ -252,20 +250,17 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 	if err != nil {
 		return result, nil
 	}
-	if reply.Rcode != dns.RcodeSuccess && len(reply.Answer) != 0 {
-		return result, nil
-	}
 	result.Rcode = reply.Rcode
 	if source != nil && (reply.Rcode == dns.RcodeSuccess || reply.Rcode == dns.RcodeNameError) {
 		*source = publicSource
 	}
-	if reply.Rcode == dns.RcodeSuccess {
+	if reply.Rcode == dns.RcodeSuccess || reply.Rcode == dns.RcodeNameError {
 		result.Addresses, result.Rcode, err = resolveAnswerChain(reply, qtype, follow, func(addr netip.Addr) error {
 			if !publicAddress(addr) {
 				return fmt.Errorf("non-public address")
 			}
 			return nil
-		})
+		}, &result)
 		if err != nil {
 			result.Rcode = dns.RcodeServerFailure
 			result.Addresses = nil
@@ -292,7 +287,7 @@ func publicAddress(addr netip.Addr) bool {
 }
 
 // resolveAnswerChain validates every answer and follows missing aliases at the same upstream.
-func resolveAnswerChain(reply *dns.Msg, qtype uint16, follow func(string) (*dns.Msg, error), check func(netip.Addr) error) ([]netip.Addr, uint16, error) {
+func resolveAnswerChain(reply *dns.Msg, qtype uint16, follow func(string) (*dns.Msg, error), check func(netip.Addr) error, result *Resolution) ([]netip.Addr, uint16, error) {
 	const maxAliases = 8
 	if len(reply.Question) != 1 {
 		return nil, 0, fmt.Errorf("invalid question")
@@ -300,13 +295,40 @@ func resolveAnswerChain(reply *dns.Msg, qtype uint16, follow func(string) (*dns.
 	current := canonical(reply.Question[0].Header().Name)
 	seen := map[string]bool{current: true}
 	aliases := 0
-	for {
-		if reply.Rcode != dns.RcodeSuccess {
-			if reply.Rcode == dns.RcodeNameError && len(reply.Answer) == 0 {
-				return nil, reply.Rcode, nil
+	var ttl uint32
+	var hasTTL bool
+	updateTTL := func(value uint32) {
+		if !hasTTL || value < ttl {
+			ttl = value
+			hasTTL = true
+		}
+	}
+	finish := func(addresses []netip.Addr, code uint16) ([]netip.Addr, uint16, error) {
+		result.HasTTL = hasTTL
+		if hasTTL {
+			result.TTL = time.Duration(ttl) * time.Second
+		}
+		if code == dns.RcodeNameError || len(addresses) == 0 {
+			soa := negativeSOA(reply, current)
+			if soa != nil {
+				negativeTTL := soa.Hdr.TTL
+				if soa.Minttl < negativeTTL {
+					negativeTTL = soa.Minttl
+				}
+				if hasTTL && ttl < negativeTTL {
+					negativeTTL = ttl
+				}
+				result.HasNegativeTTL = true
+				result.NegativeTTL = time.Duration(negativeTTL) * time.Second
 			}
+		}
+		return addresses, code, nil
+	}
+	for {
+		if reply.Rcode != dns.RcodeSuccess && reply.Rcode != dns.RcodeNameError {
 			return nil, 0, fmt.Errorf("invalid alias response")
 		}
+		negative := reply.Rcode == dns.RcodeNameError
 		records := make(map[string][]dns.RR)
 		for _, rr := range reply.Answer {
 			owner := rr.Header().Name
@@ -325,6 +347,7 @@ func resolveAnswerChain(reply *dns.Msg, qtype uint16, follow func(string) (*dns.
 			var addresses []netip.Addr
 			var target string
 			for _, rr := range group {
+				updateTTL(rr.Header().TTL)
 				switch a := rr.(type) {
 				case *dns.CNAME:
 					if target != "" || len(group) != 1 || !strings.HasSuffix(a.Target, ".") || !validDomain(a.Target, false) {
@@ -346,6 +369,9 @@ func resolveAnswerChain(reply *dns.Msg, qtype uint16, follow func(string) (*dns.
 				}
 			}
 			if target == "" {
+				if negative {
+					return nil, 0, fmt.Errorf("address in negative response")
+				}
 				if len(records) != 0 {
 					return nil, 0, fmt.Errorf("unrelated answers")
 				}
@@ -354,7 +380,7 @@ func resolveAnswerChain(reply *dns.Msg, qtype uint16, follow func(string) (*dns.
 						return nil, 0, err
 					}
 				}
-				return addresses, dns.RcodeSuccess, nil
+				return finish(addresses, dns.RcodeSuccess)
 			}
 			aliases++
 			if aliases > maxAliases || seen[target] {
@@ -367,8 +393,11 @@ func resolveAnswerChain(reply *dns.Msg, qtype uint16, follow func(string) (*dns.
 		if len(records) != 0 {
 			return nil, 0, fmt.Errorf("unrelated answers")
 		}
-		if !followed {
-			return nil, dns.RcodeSuccess, nil
+		if negative {
+			return finish(nil, dns.RcodeNameError)
+		}
+		if !followed || negativeSOA(reply, current) != nil {
+			return finish(nil, dns.RcodeSuccess)
 		}
 		var err error
 		reply, err = follow(current)
@@ -376,6 +405,26 @@ func resolveAnswerChain(reply *dns.Msg, qtype uint16, follow func(string) (*dns.
 			return nil, 0, err
 		}
 	}
+}
+
+// negativeSOA accepts one applicable SOA; ambiguous or unrelated authority is not cacheable.
+func negativeSOA(reply *dns.Msg, name string) *dns.SOA {
+	var soa *dns.SOA
+	for _, rr := range reply.Ns {
+		candidate, ok := rr.(*dns.SOA)
+		if !ok || candidate.Hdr.Class != dns.ClassINET {
+			continue
+		}
+		zone := canonical(candidate.Hdr.Name)
+		if candidate.Hdr.Name != "." && (!validDomain(candidate.Hdr.Name, false) || (name != zone && !strings.HasSuffix(name, "."+zone))) {
+			continue
+		}
+		if soa != nil {
+			return nil
+		}
+		soa = candidate
+	}
+	return soa
 }
 
 // candidateInterfaces reads interface state without sending network traffic.

@@ -586,6 +586,10 @@ func TestResolveFollowsPrivateCNAMEOnSameResolver(t *testing.T) {
 			r.Answer = []dns.RR{&dns.CNAME{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, CNAME: rdata.CNAME{Target: "target.private.test."}}}
 		case "target.private.test.", "wild.private.test.":
 			r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.1")}}}
+		case "missing.private.test.":
+			r.Rcode = dns.RcodeNameError
+			r.Answer = []dns.RR{&dns.CNAME{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 20}, CNAME: rdata.CNAME{Target: "absent.private.test."}}}
+			r.Ns = []dns.RR{&dns.SOA{Hdr: dns.Header{Name: "private.test.", Class: dns.ClassINET, TTL: 60}, SOA: rdata.SOA{Ns: "ns.private.test.", Mbox: "admin.private.test.", Serial: 1, Refresh: 60, Retry: 30, Expire: 300, Minttl: 30}}}
 		case "bad.private.test.":
 			r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.1")}}, &dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr("10.0.0.1")}}}
 		default:
@@ -613,10 +617,14 @@ func TestResolveFollowsPrivateCNAMEOnSameResolver(t *testing.T) {
 			t.Fatalf("%s: %+v, %v", tc.name, value, err)
 		}
 	}
+	negative, err := NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": pc.LocalAddr().String()}, Timeout: time.Second}).Resolve(context.Background(), "missing.example.test", dns.TypeA)
+	if err != nil || negative.Rcode != dns.RcodeNameError || !negative.HasNegativeTTL || negative.NegativeTTL != 20*time.Second {
+		t.Fatalf("private negative %+v, %v", negative, err)
+	}
 	mu.Lock()
 	got := strings.Join(names, ",")
 	mu.Unlock()
-	if got != "control.test.,app.private.test.,target.private.test.,control.test.,wild.private.test.,control.test.,bad.private.test." {
+	if got != "control.test.,app.private.test.,target.private.test.,control.test.,wild.private.test.,control.test.,bad.private.test.,control.test.,missing.private.test." {
 		t.Fatalf("queries %s", got)
 	}
 }
@@ -634,7 +642,7 @@ func TestResolveCNAMEAndAnswerSafety(t *testing.T) {
 		want  uint16
 		count int
 	}{
-		{"complete chain", dns.RcodeSuccess, 1}, {"loop", dns.RcodeServerFailure, 2}, {"long chain", dns.RcodeServerFailure, 9}, {"max chain", dns.RcodeSuccess, 9}, {"mixed alias and address", dns.RcodeServerFailure, 1}, {"mixed addresses", dns.RcodeServerFailure, 1}, {"wildcard owner", dns.RcodeServerFailure, 1}, {"wildcard target", dns.RcodeServerFailure, 1}, {"unrelated answer", dns.RcodeServerFailure, 1}, {"nxdomain alias", dns.RcodeServerFailure, 1},
+		{"complete chain", dns.RcodeSuccess, 1}, {"loop", dns.RcodeServerFailure, 2}, {"long chain", dns.RcodeServerFailure, 9}, {"max chain", dns.RcodeSuccess, 9}, {"mixed alias and address", dns.RcodeServerFailure, 1}, {"mixed addresses", dns.RcodeServerFailure, 1}, {"wildcard owner", dns.RcodeServerFailure, 1}, {"wildcard target", dns.RcodeServerFailure, 1}, {"unrelated answer", dns.RcodeServerFailure, 1}, {"nxdomain alias", dns.RcodeNameError, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -747,5 +755,130 @@ func TestResolveRejectsNonPublicIPv6(t *testing.T) {
 				t.Fatalf("unsafe address: %+v, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestResolveNegativeMetadataAndAD(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		name := q.Question[0].Header().Name
+		r := dnsutil.SetReply(q)
+		r.AuthenticatedData = true
+		r.Rcode = dns.RcodeNameError
+		r.Answer = []dns.RR{&dns.CNAME{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 20}, CNAME: rdata.CNAME{Target: "absent.example.test."}}}
+		r.Ns = []dns.RR{&dns.SOA{Hdr: dns.Header{Name: "example.test.", Class: dns.ClassINET, TTL: 60}, SOA: rdata.SOA{Ns: "ns.example.test.", Mbox: "admin.example.test.", Serial: 1, Refresh: 60, Retry: 30, Expire: 300, Minttl: 30}}}
+		_ = r.Pack()
+		_, _ = io.Copy(w, r)
+	})}
+	go srv.ListenAndServe()
+	defer srv.Shutdown(context.Background())
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := Resolve(context.Background(), p, "app.example.test", dns.TypeA, ResolveOptions{PublicEndpoint: pc.LocalAddr().String(), PublicInterface: iface})
+	if err != nil || result.Rcode != dns.RcodeNameError || !result.HasNegativeTTL || result.NegativeTTL != 20*time.Second || result.AuthenticatedData {
+		t.Fatalf("negative metadata %+v, %v", result, err)
+	}
+}
+
+func TestResolveTTLMetadata(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		name := q.Question[0].Header().Name
+		r := dnsutil.SetReply(q)
+		r.AuthenticatedData = true
+		switch name {
+		case "positive.example.test.":
+			r.Answer = []dns.RR{&dns.CNAME{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 20}, CNAME: rdata.CNAME{Target: "target.example.test."}}, &dns.A{Hdr: dns.Header{Name: "target.example.test.", Class: dns.ClassINET, TTL: 50}, A: rdata.A{Addr: netip.MustParseAddr("8.8.8.8")}}}
+		case "aliasnodata.example.test.":
+			r.Answer = []dns.RR{&dns.CNAME{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 20}, CNAME: rdata.CNAME{Target: "absent.example.test."}}}
+			r.Ns = []dns.RR{&dns.SOA{Hdr: dns.Header{Name: "example.test.", Class: dns.ClassINET, TTL: 60}, SOA: rdata.SOA{Ns: "ns.example.test.", Mbox: "admin.example.test.", Serial: 1, Refresh: 60, Retry: 30, Expire: 300, Minttl: 30}}}
+		case "nodata.example.test.", "unrelated.example.test.":
+			zone := "example.test."
+			if name == "unrelated.example.test." {
+				zone = "other.test."
+			}
+			r.Ns = []dns.RR{&dns.SOA{Hdr: dns.Header{Name: zone, Class: dns.ClassINET, TTL: 60}, SOA: rdata.SOA{Ns: "ns.example.test.", Mbox: "admin.example.test.", Serial: 1, Refresh: 60, Retry: 30, Expire: 300, Minttl: 30}}}
+		}
+		_ = r.Pack()
+		_, _ = io.Copy(w, r)
+	})}
+	go srv.ListenAndServe()
+	defer srv.Shutdown(context.Background())
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ResolveOptions{PublicEndpoint: pc.LocalAddr().String(), PublicInterface: iface}
+	positive, err := Resolve(context.Background(), p, "positive.example.test", dns.TypeA, opts)
+	if err != nil || positive.Rcode != dns.RcodeSuccess || !positive.HasTTL || positive.TTL != 20*time.Second || positive.HasNegativeTTL || positive.AuthenticatedData {
+		t.Fatalf("positive %+v, %v", positive, err)
+	}
+	nodata, err := Resolve(context.Background(), p, "nodata.example.test", dns.TypeA, opts)
+	if err != nil || nodata.Rcode != dns.RcodeSuccess || len(nodata.Addresses) != 0 || !nodata.HasNegativeTTL || nodata.NegativeTTL != 30*time.Second || nodata.AuthenticatedData {
+		t.Fatalf("nodata %+v, %v", nodata, err)
+	}
+	aliasNoData, err := Resolve(context.Background(), p, "aliasnodata.example.test", dns.TypeA, opts)
+	if err != nil || aliasNoData.Rcode != dns.RcodeSuccess || !aliasNoData.HasNegativeTTL || aliasNoData.NegativeTTL != 20*time.Second {
+		t.Fatalf("alias nodata %+v, %v", aliasNoData, err)
+	}
+
+	unrelated, err := Resolve(context.Background(), p, "unrelated.example.test", dns.TypeA, opts)
+	if err != nil || unrelated.Rcode != dns.RcodeSuccess || unrelated.HasNegativeTTL {
+		t.Fatalf("unrelated SOA %+v, %v", unrelated, err)
+	}
+}
+
+func TestResolveRejectsServiceBindingQuestions(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range []uint16{dns.TypeHTTPS, dns.TypeSVCB} {
+		if _, err := Resolve(context.Background(), p, "app.example.test", typ, ResolveOptions{PublicEndpoint: pc.LocalAddr().String(), PublicInterface: iface}); err == nil {
+			t.Fatalf("type %d accepted", typ)
+		}
+	}
+	if err := pc.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [512]byte
+	if _, _, err := pc.ReadFrom(buf[:]); err == nil {
+		t.Fatal("unsupported question reached upstream")
+	} else if e, ok := err.(net.Error); !ok || !e.Timeout() {
+		t.Fatal(err)
 	}
 }
