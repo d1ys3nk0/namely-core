@@ -28,15 +28,20 @@ func Exchange(ctx context.Context, network, endpoint, ifaceName string, q *dns.M
 	if err != nil {
 		return nil, err
 	}
-	if net.ParseIP(host) == nil {
+	ip := net.ParseIP(host)
+	if ip == nil {
 		return nil, fmt.Errorf("resolver must be a literal address")
 	}
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
 		return nil, fmt.Errorf("interface %q: %w", ifaceName, err)
 	}
+	family := "6"
+	if ip.To4() != nil {
+		family = "4"
+	}
 	exchange := func(network string) (*dns.Msg, error) {
-		conn, err := (&net.Dialer{Control: interfaceControl(iface)}).DialContext(ctx, network+"4", endpoint)
+		conn, err := (&net.Dialer{Control: interfaceControl(iface)}).DialContext(ctx, network+family, endpoint)
 		if err != nil {
 			return nil, err
 		}

@@ -423,3 +423,26 @@ func TestDoHCloseClosesIdleConnection(t *testing.T) {
 		t.Fatal("idle connection remained open")
 	}
 }
+
+func TestExchangeIPv6Resolver(t *testing.T) {
+	pc, err := net.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(ctx context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		r := dnsutil.SetReply(q)
+		if err := r.Pack(); err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = io.Copy(w, r)
+	})}
+	go srv.ListenAndServe()
+	defer srv.Shutdown(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	q := dnsutil.SetQuestion(new(dns.Msg), "control.example.test.", dns.TypeAAAA)
+	if _, err := Exchange(ctx, "udp", pc.LocalAddr().String(), loopback(t), q); err != nil {
+		t.Fatal(err)
+	}
+}
