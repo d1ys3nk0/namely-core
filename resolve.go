@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -44,12 +45,13 @@ type Resolution struct {
 
 // Resolver retains bounded answers and source choices for related questions.
 type Resolver struct {
-	profile Profile
-	options ResolveOptions
-	mu      sync.Mutex
-	choices map[string]sourceChoice
-	cache   map[cacheKey]cacheEntry
-	flights map[string]*lookupFlight
+	profile    Profile
+	options    ResolveOptions
+	mu         sync.Mutex
+	choices    map[string]sourceChoice
+	cache      map[cacheKey]cacheEntry
+	flights    map[string]*lookupFlight
+	generation uint64
 }
 type sourceChoice struct {
 	source  string
@@ -65,12 +67,13 @@ type cacheEntry struct {
 	source  string
 }
 type lookupFlight struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	key     cacheKey
-	result  Resolution
-	err     error
+	done       chan struct{}
+	cancel     context.CancelFunc
+	waiters    int
+	key        cacheKey
+	generation uint64
+	result     Resolution
+	err        error
 }
 
 const sourceLease = time.Second
@@ -82,6 +85,38 @@ const publicSource = "\x00public"
 func NewResolver(p Profile, opts ResolveOptions) *Resolver {
 	return &Resolver{profile: p, options: opts, choices: make(map[string]sourceChoice), cache: make(map[cacheKey]cacheEntry), flights: make(map[string]*lookupFlight)}
 }
+
+// Invalidate discards selections and answers after a network or power transition.
+// The host must call it whenever interfaces, VPN state, sleep or wake change.
+func (r *Resolver) Invalidate() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.invalidateLocked()
+}
+
+// Reload validates a complete profile before replacing it and invalidating prior state.
+func (r *Resolver) Reload(input io.Reader) error {
+	p, err := ParseProfile(input)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.profile = p
+	r.invalidateLocked()
+	return nil
+}
+
+func (r *Resolver) invalidateLocked() {
+	r.generation++
+	clear(r.choices)
+	clear(r.cache)
+	for _, f := range r.flights {
+		f.cancel()
+	}
+	clear(r.flights)
+}
+
 func (r *Resolver) now() time.Time {
 	if r.options.Clock != nil {
 		return r.options.Clock()
@@ -126,8 +161,12 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 			r.mu.Unlock()
 			select {
 			case <-f.done:
-				if f.key == key {
-					return cloneResolution(f.result), f.err
+				r.mu.Lock()
+				current := f.generation == r.generation
+				result, err := cloneResolution(f.result), f.err
+				r.mu.Unlock()
+				if current && f.key == key {
+					return result, err
 				}
 			case <-ctx.Done():
 				r.mu.Lock()
@@ -144,20 +183,21 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 			continue
 		}
 		call, cancel := context.WithCancel(context.Background())
-		f := &lookupFlight{done: make(chan struct{}), cancel: cancel, waiters: 1, key: key}
+		f := &lookupFlight{done: make(chan struct{}), cancel: cancel, waiters: 1, key: key, generation: r.generation}
+		profile := r.profile
 		r.flights[key.name] = f
 		r.mu.Unlock()
 		started := r.now()
 		go func() {
 			var source string
 			limit := sourceLease
-			result, err := resolve(call, r.profile, name, qtype, r.options, choice.source, &source, &limit)
+			result, err := resolve(call, profile, name, qtype, r.options, choice.source, &source, &limit)
 			if err == nil && call.Err() == nil && choice.source != "" && !r.now().Before(choice.expires) {
 				choice = sourceChoice{}
 				source = ""
 				limit = sourceLease
 				started = r.now()
-				result, err = resolve(call, r.profile, name, qtype, r.options, "", &source, &limit)
+				result, err = resolve(call, profile, name, qtype, r.options, "", &source, &limit)
 			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
@@ -166,7 +206,7 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 			if r.flights[key.name] == f {
 				delete(r.flights, key.name)
 			}
-			if err != nil || call.Err() != nil {
+			if f.generation != r.generation || err != nil || call.Err() != nil {
 				f.result, f.err = cloneResolution(result), err
 				return
 			}
@@ -215,7 +255,11 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 			// Results not admitted to cache are delivered by the flight.
 			r.mu.Lock()
 			result, err := cloneResolution(f.result), f.err
+			current := f.generation == r.generation
 			r.mu.Unlock()
+			if !current {
+				continue
+			}
 			return result, err
 		case <-ctx.Done():
 			r.mu.Lock()
