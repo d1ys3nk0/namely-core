@@ -130,8 +130,8 @@ func validResolver(s string) bool {
 		return false
 	}
 	if u.Port() != "" {
-		_, err := net.LookupPort("tcp", u.Port())
-		if err != nil {
+		port, err := net.LookupPort("tcp", u.Port())
+		if err != nil || port < 1 || port > 65535 {
 			return false
 		}
 	}

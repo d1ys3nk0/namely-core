@@ -84,3 +84,18 @@ func TestCurrentReturnsIndependentCopy(t *testing.T) {
 		t.Fatal("caller modified active configuration")
 	}
 }
+
+func TestReloadRejectsZeroResolverPortAndPreservesProfile(t *testing.T) {
+	var store ConfigStore
+	if err := store.Reload(strings.NewReader(validProfile)); err != nil {
+		t.Fatal(err)
+	}
+	invalid := strings.Replace(validProfile, "https://1.1.1.1/dns-query", "https://1.1.1.1:0/dns-query", 1)
+	if err := store.Reload(strings.NewReader(invalid)); err == nil {
+		t.Fatal("zero-port resolver accepted")
+	}
+	current, ok := store.Current()
+	if !ok || current.Resolver != "https://1.1.1.1/dns-query" {
+		t.Fatalf("prior profile lost: %#v", current)
+	}
+}
