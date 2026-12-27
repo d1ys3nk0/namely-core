@@ -62,7 +62,11 @@ func TestLookupAndListeners(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer srv.Close()
+			t.Cleanup(func() {
+				if err := srv.Close(); err != nil {
+					t.Errorf("shutdown: %v", err)
+				}
+			})
 			resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, network, srv.Addr())
 			}}
