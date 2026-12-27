@@ -190,6 +190,9 @@ func publicAddress(addr netip.Addr) bool {
 func answerAddresses(reply *dns.Msg, qtype uint16) ([]netip.Addr, error) {
 	var addresses []netip.Addr
 	for _, rr := range reply.Answer {
+		if len(reply.Question) != 1 || !strings.EqualFold(rr.Header().Name, reply.Question[0].Header().Name) || rr.Header().Class != dns.ClassINET {
+			return nil, fmt.Errorf("unexpected answer owner or class")
+		}
 		switch a := rr.(type) {
 		case *dns.A:
 			if qtype != dns.TypeA {
