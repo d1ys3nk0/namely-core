@@ -3,6 +3,8 @@ package adapter
 import (
 	"context"
 	"crypto/x509"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -103,6 +105,16 @@ func TestExchangeRejectsMismatchedQuestion(t *testing.T) {
 }
 
 func TestDoHValidatesTLSAndDoesNotUseSystemDNS(t *testing.T) {
+	previous := net.DefaultResolver
+	calls := make(chan struct{}, 1)
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		select {
+		case calls <- struct{}{}:
+		default:
+		}
+		return nil, fmt.Errorf("unexpected DNS bootstrap")
+	}}
+	defer func() { net.DefaultResolver = previous }()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/dns-message" {
 			t.Error("invalid DoH request")
@@ -129,7 +141,7 @@ func TestDoHValidatesTLSAndDoesNotUseSystemDNS(t *testing.T) {
 	defer srv.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
-	endpoint := strings.Replace(srv.URL, "127.0.0.1", "example.com", 1) + "/dns-query"
+	endpoint := strings.Replace(srv.URL, "127.0.0.1", "bootstrap-trap.example.com", 1) + "/dns-query"
 	client, err := NewDoH(endpoint, srv.Listener.Addr().String(), roots)
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +151,12 @@ func TestDoHValidatesTLSAndDoesNotUseSystemDNS(t *testing.T) {
 	if _, err := client.Exchange(context.Background(), q); err != nil {
 		t.Fatalf("valid TLS: %v", err)
 	}
-	bad, err := NewDoH(strings.Replace(endpoint, "example.com", "wrong.test", 1), srv.Listener.Addr().String(), roots)
+	select {
+	case <-calls:
+		t.Fatal("DoH bootstrap used the system resolver")
+	default:
+	}
+	bad, err := NewDoH(strings.Replace(endpoint, "bootstrap-trap.example.com", "wrong.test", 1), srv.Listener.Addr().String(), roots)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,5 +270,100 @@ func TestDoHRejectsRedirect(t *testing.T) {
 	case <-reached:
 		t.Fatal("redirect followed")
 	default:
+	}
+}
+
+func TestTCPWaitingExchangeHonorsCancellationAndDeadline(t *testing.T) {
+	for _, mode := range []string{"cancel", "deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(done)
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				b := make([]byte, 2)
+				if _, err := io.ReadFull(c, b); err != nil {
+					return
+				}
+				close(started)
+				<-release
+			}()
+			defer func() { close(release); ln.Close(); <-done }()
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if mode == "deadline" {
+				ctx, cancel = context.WithTimeout(context.Background(), 200*time.Millisecond)
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
+			}
+			defer cancel()
+			result := make(chan error, 1)
+			iface := loopback(t)
+			go func() {
+				_, err := Exchange(ctx, "tcp", ln.Addr().String(), iface, dnsutil.SetQuestion(new(dns.Msg), "example.test.", dns.TypeA))
+				result <- err
+			}()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("query did not reach TCP fixture")
+			}
+			if mode == "cancel" {
+				cancel()
+			}
+			select {
+			case err := <-result:
+				if err == nil || ctx.Err() == nil {
+					t.Fatalf("exchange: %v, context: %v", err, ctx.Err())
+				}
+			case <-time.After(time.Second):
+				t.Fatal("exchange did not stop")
+			}
+			if mode == "deadline" && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("context: %v", ctx.Err())
+			}
+		})
+	}
+}
+
+func TestDoHWaitingExchangeHonorsDeadline(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(started); <-release }))
+	defer srv.Close()
+	defer close(release)
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	client, err := NewDoH(strings.Replace(srv.URL, "127.0.0.1", "example.com", 1), srv.Listener.Addr().String(), roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := client.Exchange(ctx, dnsutil.SetQuestion(new(dns.Msg), "example.test.", dns.TypeA))
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("query did not reach HTTPS fixture")
+	}
+	select {
+	case err := <-result:
+		if err == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("exchange: %v, context: %v", err, ctx.Err())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("exchange did not stop at deadline")
 	}
 }
