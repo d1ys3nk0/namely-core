@@ -70,6 +70,10 @@ func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		}
 		endpoint := net.JoinHostPort(addr.String(), "53")
 		if v := opts.NetworkEndpoints[n.Name]; v != "" {
+			parsed, parseErr := netip.ParseAddrPort(v)
+			if parseErr != nil || parsed.Port() == 0 || parsed.Addr().Zone() != "" || parsed.Addr().Unmap() != addr.Unmap() {
+				return result, fmt.Errorf("network %q endpoint must use its resolver IP and a valid port", n.Name)
+			}
 			endpoint = v
 		}
 		eligible, e := identityInterfaces(n, addr, interfaces)

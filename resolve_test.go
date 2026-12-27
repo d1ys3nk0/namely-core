@@ -282,3 +282,44 @@ func TestStoppedApplicationDoesNotChangeResolution(t *testing.T) {
 		t.Fatalf("queries %s", got)
 	}
 }
+
+func TestResolveRejectsInvalidPrivateEndpointWithoutFallback(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	for _, endpoint := range []string{"not-an-endpoint", "127.0.0.2:53", "127.0.0.1:not-a-port", "127.0.0.1:0"} {
+		t.Run(endpoint, func(t *testing.T) {
+			pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			queries := make(chan string, 4)
+			srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+				queries <- q.Question[0].Header().Name
+				r := dnsutil.SetReply(q)
+				r.Rcode = dns.RcodeNameError
+				_ = r.Pack()
+				_, _ = io.Copy(w, r)
+			})}
+			go srv.ListenAndServe()
+			defer srv.Shutdown(context.Background())
+			p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks:\n  - name: first\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8]\n  - name: second\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8]\nroutes:\n  - domain: '*.example.test'\n    via: {first: '*.one.test', second: '*.two.test'}\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = Resolve(context.Background(), p, "app.example.test", dns.TypeA, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": endpoint, "second": pc.LocalAddr().String()}, PublicEndpoint: pc.LocalAddr().String(), PublicInterface: iface, Timeout: 50 * time.Millisecond})
+			if err == nil {
+				t.Fatal("invalid endpoint did not return an error")
+			}
+			select {
+			case q := <-queries:
+				t.Fatalf("later upstream received %q", q)
+			default:
+			}
+		})
+	}
+}
