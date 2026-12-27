@@ -1,0 +1,134 @@
+package namely
+
+import (
+	"context"
+	"io"
+	"net/netip"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
+	"codeberg.org/miekg/dns/rdata"
+)
+
+func TestExplanationReportsCacheAndLease(t *testing.T) {
+	endpoint, iface := cacheFixture(t, func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) { cacheReply(w, q, dns.RcodeSuccess, 30) })
+	r := NewResolver(cacheProfile(t), ResolveOptions{PublicEndpoint: endpoint, PublicInterface: iface, Clock: func() time.Time { return time.Unix(100, 0) }})
+	_, cold, err := r.ResolveWithDiagnostics(context.Background(), "cache.example.test", dns.TypeA)
+	if err != nil || cold.Cache != "miss" || cold.SelectedNetwork != "public" || cold.LeaseRemaining <= 0 {
+		t.Fatalf("cold explanation: %+v, %v", cold, err)
+	}
+	_, warm, err := r.ResolveWithDiagnostics(context.Background(), "cache.example.test", dns.TypeA)
+	if err != nil || warm.Cache != "hit" || warm.SelectedNetwork != "public" || warm.LeaseRemaining <= 0 {
+		t.Fatalf("warm explanation: %+v, %v", warm, err)
+	}
+}
+
+func TestExplanationDistinguishesNetworkDecisions(t *testing.T) {
+	for _, tc := range []struct{ behavior, cause string }{
+		{"identity", "identity_failure"}, {"negative", "nxdomain"}, {"nodata", "nodata"}, {"timeout", "timeout"}, {"range", "range_violation"}, {"route", "route_error"},
+	} {
+		t.Run(tc.behavior, func(t *testing.T) {
+			endpoint, iface := cacheFixture(t, func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+				reply := dnsutil.SetReply(q)
+				if q.Question[0].Header().Name == "control.test." {
+					if tc.behavior == "identity" {
+						reply.Rcode = dns.RcodeNameError
+					} else {
+						reply.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: "control.test.", Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.7")}}}
+					}
+				} else {
+					switch tc.behavior {
+					case "negative":
+						reply.Rcode = dns.RcodeNameError
+					case "timeout":
+						return
+					case "range", "route":
+						addr := "10.0.0.1"
+						if tc.behavior == "route" {
+							addr = "192.0.2.1"
+						}
+						reply.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr(addr)}}}
+					}
+				}
+				_ = reply.Pack()
+				_, _ = io.Copy(w, reply)
+			})
+			p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks:\n  - name: private\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8, 192.0.2.0/24]\nroutes:\n  - domain: '*.example.test'\n    via: {private: '*.internal.test'}\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"private": endpoint}, PublicEndpoint: endpoint, PublicInterface: iface, Timeout: 20 * time.Millisecond})
+			_, d, err := r.ResolveWithDiagnostics(context.Background(), "app.example.test", dns.TypeA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.Rule != "*.example.test" {
+				t.Fatalf("rule: %+v", d)
+			}
+			found := false
+			for _, event := range d.Events {
+				if event.Network == "private" && event.Cause == tc.cause {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("missing %s: %+v", tc.cause, d)
+			}
+		})
+	}
+}
+
+func TestExplanationForJoinedRequests(t *testing.T) {
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	var calls atomic.Int32
+	endpoint, iface := cacheFixture(t, func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		calls.Add(1)
+		entered <- struct{}{}
+		<-release
+		cacheReply(w, q, dns.RcodeSuccess, 30)
+	})
+	r := NewResolver(cacheProfile(t), ResolveOptions{PublicEndpoint: endpoint, PublicInterface: iface})
+	results := make(chan Diagnostics, 2)
+	request := func() {
+		_, d, err := r.ResolveWithDiagnostics(context.Background(), "shared.example.test", dns.TypeA)
+		if err != nil {
+			t.Error(err)
+		}
+		results <- d
+	}
+	go request()
+	<-entered
+	go request()
+	deadline := time.Now().Add(time.Second)
+	for {
+		r.mu.Lock()
+		f := r.flights["shared.example.test"]
+		joined := f != nil && f.waiters == 2
+		r.mu.Unlock()
+		if joined {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("request did not join")
+		}
+		runtime.Gosched()
+	}
+	close(release)
+	a, b := <-results, <-results
+	if calls.Load() != 1 || !((a.Cache == "miss" && b.Cache == "joined") || (a.Cache == "joined" && b.Cache == "miss")) || a.SelectedNetwork != "public" || b.SelectedNetwork != "public" {
+		t.Fatalf("calls=%d explanations=%+v %+v", calls.Load(), a, b)
+	}
+	if len(a.Events) == 0 || len(b.Events) == 0 {
+		t.Fatalf("missing events: %+v %+v", a, b)
+	}
+	a.Events[0].Cause = "changed"
+	if b.Events[0].Cause == "changed" {
+		t.Fatal("explanations share mutable events")
+	}
+}

@@ -3,6 +3,7 @@ package namely
 import (
 	"context"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -43,6 +44,49 @@ type Resolution struct {
 	AuthenticatedData bool
 }
 
+// DiagnosticEvent describes a decision without including query names or endpoints.
+type DiagnosticEvent struct {
+	Network string
+	Public  bool
+	Cause   string
+}
+
+// Diagnostics describes one lookup. Rule is the first matched route pattern, or empty
+// when no rule matched. Cache is miss, hit, or joined. Public selection is "public".
+type Diagnostics struct {
+	Rule            string
+	SelectedNetwork string
+	SelectedPublic  bool
+	Cache           string
+	LeaseRemaining  time.Duration
+	Events          []DiagnosticEvent
+}
+
+func diagnosticRule(p Profile, name string) string {
+	name = canonical(name)
+	for _, route := range p.Routes {
+		if _, ok := routeMatch(route.Domain, name); ok {
+			return route.Domain
+		}
+	}
+	return ""
+}
+func diagnosticSource(source string) string {
+	if source == publicSource {
+		return "public"
+	}
+	return source
+}
+func (d *Diagnostics) event(network, cause string) {
+	if d != nil {
+		d.Events = append(d.Events, DiagnosticEvent{Network: diagnosticSource(network), Public: network == publicSource, Cause: cause})
+	}
+}
+func cloneDiagnostics(d Diagnostics) Diagnostics {
+	d.Events = append([]DiagnosticEvent(nil), d.Events...)
+	return d
+}
+
 // Resolver retains bounded answers and source choices for related questions.
 type Resolver struct {
 	profile    Profile
@@ -67,13 +111,14 @@ type cacheEntry struct {
 	source  string
 }
 type lookupFlight struct {
-	done       chan struct{}
-	cancel     context.CancelFunc
-	waiters    int
-	key        cacheKey
-	generation uint64
-	result     Resolution
-	err        error
+	done        chan struct{}
+	cancel      context.CancelFunc
+	waiters     int
+	key         cacheKey
+	generation  uint64
+	result      Resolution
+	diagnostics Diagnostics
+	err         error
 }
 
 const sourceLease = time.Second
@@ -130,6 +175,17 @@ func cloneResolution(v Resolution) Resolution {
 
 // Resolve keeps address families on the same selected source during its lease.
 func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Resolution, error) {
+	return r.resolveWithDiagnostics(ctx, name, qtype, nil)
+}
+
+// ResolveWithDiagnostics returns an ephemeral explanation for this request. It does not retain a query history.
+func (r *Resolver) ResolveWithDiagnostics(ctx context.Context, name string, qtype uint16) (Resolution, Diagnostics, error) {
+	var d Diagnostics
+	result, err := r.resolveWithDiagnostics(ctx, name, qtype, &d)
+	return result, d, err
+}
+
+func (r *Resolver) resolveWithDiagnostics(ctx context.Context, name string, qtype uint16, out *Diagnostics) (Resolution, error) {
 	key := cacheKey{canonical(name), qtype}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -137,6 +193,9 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 		}
 		r.mu.Lock()
 		now := r.now()
+		if out != nil {
+			*out = Diagnostics{Rule: diagnosticRule(r.profile, name), Cache: "miss"}
+		}
 		choice := r.choices[key.name]
 		if !now.Before(choice.expires) {
 			delete(r.choices, key.name)
@@ -145,6 +204,19 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 		if entry, ok := r.cache[key]; ok {
 			if now.Before(entry.expires) && choice.source == entry.source && choice.source != "" {
 				value := cloneResolution(entry.result)
+				if out != nil {
+					out.Cache = "hit"
+					out.SelectedNetwork = diagnosticSource(choice.source)
+					out.SelectedPublic = choice.source == publicSource
+					out.LeaseRemaining = choice.expires.Sub(now)
+					cause := "answer"
+					if value.Rcode == dns.RcodeNameError {
+						cause = "nxdomain"
+					} else if len(value.Addresses) == 0 {
+						cause = "nodata"
+					}
+					out.event(choice.source, cause)
+				}
 				remaining := entry.expires.Sub(now)
 				if len(value.Addresses) > 0 {
 					value.TTL = remaining
@@ -164,6 +236,10 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 				r.mu.Lock()
 				current := f.generation == r.generation
 				result, err := cloneResolution(f.result), f.err
+				if current && f.key == key && out != nil {
+					*out = cloneDiagnostics(f.diagnostics)
+					out.Cache = "joined"
+				}
 				r.mu.Unlock()
 				if current && f.key == key {
 					return result, err
@@ -191,13 +267,15 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 		go func() {
 			var source string
 			limit := sourceLease
-			result, err := resolve(call, profile, name, qtype, r.options, choice.source, &source, &limit)
+			d := Diagnostics{Rule: diagnosticRule(profile, name), Cache: "miss"}
+			result, err := resolve(call, profile, name, qtype, r.options, choice.source, &source, &limit, &d)
 			if err == nil && call.Err() == nil && choice.source != "" && !r.now().Before(choice.expires) {
 				choice = sourceChoice{}
 				source = ""
 				limit = sourceLease
 				started = r.now()
-				result, err = resolve(call, profile, name, qtype, r.options, "", &source, &limit)
+				d = Diagnostics{Rule: diagnosticRule(profile, name), Cache: "miss"}
+				result, err = resolve(call, profile, name, qtype, r.options, "", &source, &limit, &d)
 			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
@@ -208,6 +286,7 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 			}
 			if f.generation != r.generation || err != nil || call.Err() != nil {
 				f.result, f.err = cloneResolution(result), err
+				f.diagnostics = d
 				return
 			}
 			now := r.now()
@@ -239,6 +318,14 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 			if result.HasNegativeTTL && result.NegativeTTL > choice.expires.Sub(now) && source != "" {
 				result.NegativeTTL = max(0, choice.expires.Sub(now))
 			}
+			if source != "" {
+				d.SelectedNetwork = diagnosticSource(source)
+				d.SelectedPublic = source == publicSource
+			}
+			if source != "" && source == choice.source {
+				d.LeaseRemaining = max(0, choice.expires.Sub(now))
+			}
+			f.diagnostics = d
 			f.result, f.err = cloneResolution(result), err
 			if valid && ttl > 0 && source != "" && source == choice.source {
 				if len(r.cache) >= maxCacheEntries {
@@ -256,6 +343,9 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 			r.mu.Lock()
 			result, err := cloneResolution(f.result), f.err
 			current := f.generation == r.generation
+			if current && out != nil {
+				*out = cloneDiagnostics(f.diagnostics)
+			}
 			r.mu.Unlock()
 			if !current {
 				continue
@@ -278,10 +368,10 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 
 // Resolve selects one configured route and resolves an A or AAAA question.
 func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions) (Resolution, error) {
-	return resolve(ctx, p, name, qtype, opts, "", nil, nil)
+	return resolve(ctx, p, name, qtype, opts, "", nil, nil, nil)
 }
 
-func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions, selected string, source *string, limit *time.Duration) (Resolution, error) {
+func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions, selected string, source *string, limit *time.Duration, diag *Diagnostics) (Resolution, error) {
 	candidates, err := p.MatchRoute(name)
 	if err != nil {
 		return Resolution{}, err
@@ -290,6 +380,26 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		return Resolution{}, fmt.Errorf("unsupported question type")
 	}
 	name = canonical(name)
+	if diag != nil {
+		matched := false
+		for _, route := range p.Routes {
+			if _, ok := routeMatch(route.Domain, name); ok {
+				matched = true
+				for _, network := range p.Networks {
+					if _, ok := route.Via[network.Name]; !ok {
+						diag.event(network.Name, "not_mapped")
+					}
+				}
+				if len(route.Via) == 0 {
+					diag.event(publicSource, "empty_mapping")
+				}
+				break
+			}
+		}
+		if !matched {
+			diag.event(publicSource, "no_matching_rule")
+		}
+	}
 	result := Resolution{Name: name, Rcode: dns.RcodeServerFailure}
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -304,6 +414,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 	}
 	for _, c := range candidates {
 		if selected != "" && selected != c.Network {
+			diag.event(c.Network, "lease_skipped")
 			continue
 		}
 		var n Network
@@ -327,37 +438,89 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		}
 		eligible, e := identityInterfaces(n, addr, interfaces)
 		if e != nil {
+			diag.event(n.Name, "route_error")
 			continue
+		}
+		if len(eligible) == 0 {
+			diag.event(n.Name, "interface_unavailable")
 		}
 		for _, iface := range eligible {
 			query := dnsutil.SetQuestion(new(dns.Msg), c.Target+".", qtype)
 			call, cancel := context.WithTimeout(ctx, timeout)
 			reply, confirmed, e := exchangeNetwork(call, n, endpoint, iface, query)
+			callErr := call.Err()
 			cancel()
 			if !confirmed {
+				cause := "identity_failure"
+				if errors.Is(e, context.DeadlineExceeded) || errors.Is(callErr, context.DeadlineExceeded) {
+					cause = "identity_timeout"
+				}
+				diag.event(n.Name, cause)
 				if ctx.Err() != nil {
 					return result, ctx.Err()
 				}
 				continue
 			}
-			if e != nil || reply.Rcode != dns.RcodeSuccess && reply.Rcode != dns.RcodeNameError {
+			if diag != nil {
+				diag.SelectedNetwork = n.Name
+				diag.SelectedPublic = false
+			}
+			if e != nil {
+				cause := "upstream_error"
+				var ne net.Error
+				if errors.Is(e, context.DeadlineExceeded) || errors.Is(callErr, context.DeadlineExceeded) || errors.As(e, &ne) && ne.Timeout() {
+					cause = "timeout"
+				}
+				diag.event(n.Name, cause)
+				return result, nil
+			}
+			if reply.Rcode != dns.RcodeSuccess && reply.Rcode != dns.RcodeNameError {
+				diag.event(n.Name, "upstream_failure")
 				return result, nil
 			}
 
 			follow := func(target string) (*dns.Msg, error) {
 				call, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
-				return adapter.Exchange(call, "udp", endpoint, iface, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype))
+				reply, err := adapter.Exchange(call, "udp", endpoint, iface, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype))
+				if err != nil {
+					cause := "upstream_error"
+					var ne net.Error
+					if errors.Is(call.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout() {
+						cause = "timeout"
+					}
+					diag.event(n.Name, cause)
+				}
+				return reply, err
 			}
 			check := func(addr netip.Addr) error {
 				if !AddressInNetwork(n, addr) {
+					diag.event(n.Name, "range_violation")
 					return fmt.Errorf("address outside network")
 				}
-				return VerifyEgress(addr, iface)
+				if e := VerifyEgress(addr, iface); e != nil {
+					diag.event(n.Name, "route_error")
+					return e
+				}
+				return nil
+			}
+			eventCount := 0
+			if diag != nil {
+				eventCount = len(diag.Events)
 			}
 			addresses, code, e := resolveAnswerChain(reply, qtype, follow, check, &result)
 			if e != nil {
+				if diag != nil && (len(diag.Events) == eventCount) {
+					diag.event(n.Name, "invalid_response")
+				}
 				return result, nil
+			}
+			if code == dns.RcodeNameError {
+				diag.event(n.Name, "nxdomain")
+			} else if len(addresses) == 0 {
+				diag.event(n.Name, "nodata")
+			} else {
+				diag.event(n.Name, "answer")
 			}
 			if code == dns.RcodeNameError && selected == "" {
 				if limit != nil {
@@ -380,6 +543,13 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 	}
 	if selected != "" && selected != publicSource {
 		return result, nil
+	}
+	if diag != nil {
+		if len(candidates) > 0 {
+			diag.event(publicSource, "fallback")
+		}
+		diag.SelectedNetwork = "public"
+		diag.SelectedPublic = true
 	}
 	query := dnsutil.SetQuestion(new(dns.Msg), name+".", qtype)
 	call, cancel := context.WithTimeout(ctx, timeout)
@@ -423,10 +593,12 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		if iface == "" {
 			idx, e := routeInterface(ip)
 			if e != nil {
+				diag.event(publicSource, "route_error")
 				return result, nil
 			}
 			i, e := net.InterfaceByIndex(idx)
 			if e != nil {
+				diag.event(publicSource, "route_error")
 				return result, nil
 			}
 			iface = i.Name
@@ -437,25 +609,64 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		reply, err = adapter.Exchange(call, "udp", endpoint, iface, query)
 	}
 	if err != nil {
+		cause := "upstream_error"
+		var ne net.Error
+		if errors.Is(call.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout() {
+			cause = "timeout"
+		}
+		diag.event(publicSource, cause)
 		return result, nil
+	}
+	if reply.Rcode == dns.RcodeNameError {
+		diag.event(publicSource, "nxdomain")
+	} else if reply.Rcode != dns.RcodeSuccess {
+		diag.event(publicSource, "upstream_failure")
 	}
 	result.Rcode = reply.Rcode
 	if source != nil && (reply.Rcode == dns.RcodeSuccess || reply.Rcode == dns.RcodeNameError) {
 		*source = publicSource
 	}
 	if reply.Rcode == dns.RcodeSuccess || reply.Rcode == dns.RcodeNameError {
+		eventCount := 0
+		if diag != nil {
+			eventCount = len(diag.Events)
+		}
+		originalFollow := follow
+		follow = func(target string) (*dns.Msg, error) {
+			response, e := originalFollow(target)
+			if e != nil {
+				cause := "upstream_error"
+				var ne net.Error
+				if errors.Is(call.Err(), context.DeadlineExceeded) || errors.Is(e, context.DeadlineExceeded) || errors.As(e, &ne) && ne.Timeout() {
+					cause = "timeout"
+				}
+				diag.event(publicSource, cause)
+			}
+			return response, e
+		}
 		result.Addresses, result.Rcode, err = resolveAnswerChain(reply, qtype, follow, func(addr netip.Addr) error {
 			if !publicAddress(addr) {
+				diag.event(publicSource, "range_violation")
 				return fmt.Errorf("non-public address")
 			}
 			return nil
 		}, &result)
 		if err != nil {
+			if diag != nil && len(diag.Events) == eventCount {
+				diag.event(publicSource, "invalid_response")
+			}
 			result.Rcode = dns.RcodeServerFailure
 			result.Addresses = nil
 			if source != nil {
 				*source = ""
 			}
+		}
+	}
+	if reply.Rcode == dns.RcodeSuccess && err == nil {
+		if len(result.Addresses) == 0 {
+			diag.event(publicSource, "nodata")
+		} else {
+			diag.event(publicSource, "answer")
 		}
 	}
 	return result, nil
