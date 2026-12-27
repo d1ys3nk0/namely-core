@@ -160,12 +160,31 @@ func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 	result.Rcode = reply.Rcode
 	if reply.Rcode == dns.RcodeSuccess {
 		result.Addresses, err = answerAddresses(reply, qtype)
+		for _, addr := range result.Addresses {
+			if !publicAddress(addr) {
+				err = fmt.Errorf("non-public address")
+			}
+		}
 		if err != nil {
 			result.Rcode = dns.RcodeServerFailure
 			result.Addresses = nil
 		}
 	}
 	return result, nil
+}
+
+// publicAddress excludes special-use ranges, including documentation and benchmarking ranges.
+func publicAddress(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+		return false
+	}
+	for _, cidr := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "64:ff9b:1::/48", "100::/64", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"} {
+		if netip.MustParsePrefix(cidr).Contains(addr) {
+			return false
+		}
+	}
+	return true
 }
 
 func answerAddresses(reply *dns.Msg, qtype uint16) ([]netip.Addr, error) {

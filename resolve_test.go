@@ -323,3 +323,36 @@ func TestResolveRejectsInvalidPrivateEndpointWithoutFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveRejectsPublicSpecialAddress(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		r := dnsutil.SetReply(q)
+		r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 1}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.1")}}}
+		_ = r.Pack()
+		_, _ = io.Copy(w, r)
+	})}
+	go srv.ListenAndServe()
+	defer srv.Shutdown(context.Background())
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Resolve(context.Background(), p, "app.example.test", dns.TypeA, ResolveOptions{PublicEndpoint: pc.LocalAddr().String(), PublicInterface: iface})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Rcode != dns.RcodeServerFailure || len(got.Addresses) != 0 {
+		t.Fatalf("unsafe public answer: %+v", got)
+	}
+}
