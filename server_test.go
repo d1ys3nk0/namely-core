@@ -55,6 +55,9 @@ func TestPolicyListenerUsesResolver(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if !reply.RecursionAvailable {
+				t.Fatal("recursive resolution not advertised")
+			}
 			if reply.AuthenticatedData || len(reply.Ns) != 1 {
 				t.Fatalf("AD=%v authority=%v", reply.AuthenticatedData, reply.Ns)
 			}

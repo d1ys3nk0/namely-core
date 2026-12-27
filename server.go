@@ -46,6 +46,7 @@ func ListenResolver(network, address string, r *Resolver) (*PolicyServer, error)
 		stopCall := context.AfterFunc(serverCtx, cancel)
 		defer stopCall()
 		m := dnsutil.SetReply(q)
+		m.RecursionAvailable = true
 		if len(q.Question) != 1 || q.Question[0].Header().Class != dns.ClassINET {
 			m.Rcode = dns.RcodeFormatError
 		} else {
