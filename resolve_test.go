@@ -634,7 +634,7 @@ func TestResolveCNAMEAndAnswerSafety(t *testing.T) {
 		want  uint16
 		count int
 	}{
-		{"complete chain", dns.RcodeSuccess, 1}, {"loop", dns.RcodeServerFailure, 2}, {"long chain", dns.RcodeServerFailure, 9}, {"mixed alias and address", dns.RcodeServerFailure, 1}, {"mixed addresses", dns.RcodeServerFailure, 1}, {"wildcard owner", dns.RcodeServerFailure, 1}, {"wildcard target", dns.RcodeServerFailure, 1}, {"unrelated answer", dns.RcodeServerFailure, 1}, {"nxdomain alias", dns.RcodeServerFailure, 1},
+		{"complete chain", dns.RcodeSuccess, 1}, {"loop", dns.RcodeServerFailure, 2}, {"long chain", dns.RcodeServerFailure, 9}, {"max chain", dns.RcodeSuccess, 9}, {"mixed alias and address", dns.RcodeServerFailure, 1}, {"mixed addresses", dns.RcodeServerFailure, 1}, {"wildcard owner", dns.RcodeServerFailure, 1}, {"wildcard target", dns.RcodeServerFailure, 1}, {"unrelated answer", dns.RcodeServerFailure, 1}, {"nxdomain alias", dns.RcodeServerFailure, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -667,6 +667,12 @@ func TestResolveCNAMEAndAnswerSafety(t *testing.T) {
 					r.Answer = []dns.RR{alias(name, target)}
 				case "long chain":
 					r.Answer = []dns.RR{alias(name, fmt.Sprintf("n%d.test.", n))}
+				case "max chain":
+					if n <= 8 {
+						r.Answer = []dns.RR{alias(name, fmt.Sprintf("n%d.test.", n))}
+					} else {
+						r.Answer = []dns.RR{address(name, "8.8.8.8")}
+					}
 				case "mixed alias and address":
 					r.Answer = []dns.RR{alias(name, "target.test."), address(name, "8.8.8.8")}
 				case "mixed addresses":
