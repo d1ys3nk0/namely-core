@@ -367,3 +367,59 @@ func TestDoHWaitingExchangeHonorsDeadline(t *testing.T) {
 		t.Fatal("exchange did not stop at deadline")
 	}
 }
+
+func TestDoHCloseClosesIdleConnection(t *testing.T) {
+	closed := make(chan struct{}, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		q := &dns.Msg{Data: append(make([]byte, 2), wire...)}
+		if err := q.Unpack(); err != nil {
+			t.Error(err)
+			return
+		}
+		reply := dnsutil.SetReply(q)
+		if err := reply.Pack(); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(reply.Data[2:])
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	client, err := NewDoH(strings.Replace(srv.URL, "127.0.0.1", "example.com", 1), srv.Listener.Addr().String(), roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := client.Exchange(ctx, dnsutil.SetQuestion(new(dns.Msg), "example.test.", dns.TypeA)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+		t.Fatal("connection closed before Close")
+	default:
+	}
+	client.Close()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("idle connection remained open")
+	}
+}
