@@ -159,17 +159,31 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 				return result, nil
 			}
 			if reply.Rcode == dns.RcodeNameError {
+				if len(reply.Answer) != 0 {
+					return result, nil
+				}
 				if selected != "" {
 					result.Rcode = dns.RcodeNameError
 					return result, nil
 				}
 				break
 			}
-			addresses, e := privateAddresses(reply, n, iface, qtype)
+			follow := func(target string) (*dns.Msg, error) {
+				call, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+				return adapter.Exchange(call, "udp", endpoint, iface, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype))
+			}
+			check := func(addr netip.Addr) error {
+				if !AddressInNetwork(n, addr) {
+					return fmt.Errorf("address outside network")
+				}
+				return VerifyEgress(addr, iface)
+			}
+			addresses, code, e := resolveAnswerChain(reply, qtype, follow, check)
 			if e != nil {
 				return result, nil
 			}
-			result.Rcode = dns.RcodeSuccess
+			result.Rcode = code
 			if source != nil {
 				*source = c.Network
 			}
@@ -184,6 +198,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 	call, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var reply *dns.Msg
+	var follow func(string) (*dns.Msg, error)
 	if strings.HasPrefix(p.Resolver, "https://") {
 		bootstrap := opts.PublicBootstrap
 		if bootstrap == "" {
@@ -203,6 +218,9 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			return result, e
 		}
 		defer d.Close()
+		follow = func(target string) (*dns.Msg, error) {
+			return d.Exchange(call, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype))
+		}
 		reply, err = d.Exchange(call, query)
 	} else {
 		ip, _ := netip.ParseAddr(p.Resolver)
@@ -226,9 +244,15 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			}
 			iface = i.Name
 		}
+		follow = func(target string) (*dns.Msg, error) {
+			return adapter.Exchange(call, "udp", endpoint, iface, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype))
+		}
 		reply, err = adapter.Exchange(call, "udp", endpoint, iface, query)
 	}
 	if err != nil {
+		return result, nil
+	}
+	if reply.Rcode != dns.RcodeSuccess && len(reply.Answer) != 0 {
 		return result, nil
 	}
 	result.Rcode = reply.Rcode
@@ -236,18 +260,18 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		*source = publicSource
 	}
 	if reply.Rcode == dns.RcodeSuccess {
-		result.Addresses, err = answerAddresses(reply, qtype)
-		for _, addr := range result.Addresses {
+		result.Addresses, result.Rcode, err = resolveAnswerChain(reply, qtype, follow, func(addr netip.Addr) error {
 			if !publicAddress(addr) {
-				err = fmt.Errorf("non-public address")
+				return fmt.Errorf("non-public address")
 			}
-		}
+			return nil
+		})
 		if err != nil {
 			result.Rcode = dns.RcodeServerFailure
+			result.Addresses = nil
 			if source != nil {
 				*source = ""
 			}
-			result.Addresses = nil
 		}
 	}
 	return result, nil
@@ -256,7 +280,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 // publicAddress excludes special-use ranges, including documentation and benchmarking ranges.
 func publicAddress(addr netip.Addr) bool {
 	addr = addr.Unmap()
-	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || (addr.Is6() && !netip.MustParsePrefix("2000::/3").Contains(addr)) {
 		return false
 	}
 	for _, cidr := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "64:ff9b:1::/48", "100::/64", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"} {
@@ -267,43 +291,91 @@ func publicAddress(addr netip.Addr) bool {
 	return true
 }
 
-func answerAddresses(reply *dns.Msg, qtype uint16) ([]netip.Addr, error) {
-	var addresses []netip.Addr
-	for _, rr := range reply.Answer {
-		if len(reply.Question) != 1 || !strings.EqualFold(rr.Header().Name, reply.Question[0].Header().Name) || rr.Header().Class != dns.ClassINET {
-			return nil, fmt.Errorf("unexpected answer owner or class")
-		}
-		switch a := rr.(type) {
-		case *dns.A:
-			if qtype != dns.TypeA {
-				return nil, fmt.Errorf("unexpected answer")
+// resolveAnswerChain validates every answer and follows missing aliases at the same upstream.
+func resolveAnswerChain(reply *dns.Msg, qtype uint16, follow func(string) (*dns.Msg, error), check func(netip.Addr) error) ([]netip.Addr, uint16, error) {
+	const maxAliases = 8
+	if len(reply.Question) != 1 {
+		return nil, 0, fmt.Errorf("invalid question")
+	}
+	current := canonical(reply.Question[0].Header().Name)
+	seen := map[string]bool{current: true}
+	aliases := 0
+	for {
+		if reply.Rcode != dns.RcodeSuccess {
+			if reply.Rcode == dns.RcodeNameError && len(reply.Answer) == 0 {
+				return nil, reply.Rcode, nil
 			}
-			addresses = append(addresses, a.A.Addr)
-		case *dns.AAAA:
-			if qtype != dns.TypeAAAA {
-				return nil, fmt.Errorf("unexpected answer")
+			return nil, 0, fmt.Errorf("invalid alias response")
+		}
+		records := make(map[string][]dns.RR)
+		for _, rr := range reply.Answer {
+			owner := rr.Header().Name
+			if rr.Header().Class != dns.ClassINET || !validDomain(owner, false) {
+				return nil, 0, fmt.Errorf("invalid answer owner")
 			}
-			addresses = append(addresses, a.AAAA.Addr)
-		default:
-			return nil, fmt.Errorf("unsupported answer")
+			records[canonical(owner)] = append(records[canonical(owner)], rr)
+		}
+		followed := false
+		for {
+			group := records[current]
+			if len(group) == 0 {
+				break
+			}
+			delete(records, current)
+			var addresses []netip.Addr
+			var target string
+			for _, rr := range group {
+				switch a := rr.(type) {
+				case *dns.CNAME:
+					if target != "" || len(group) != 1 || !strings.HasSuffix(a.Target, ".") || !validDomain(a.Target, false) {
+						return nil, 0, fmt.Errorf("invalid alias")
+					}
+					target = canonical(a.Target)
+				case *dns.A:
+					if qtype != dns.TypeA {
+						return nil, 0, fmt.Errorf("unexpected answer type")
+					}
+					addresses = append(addresses, a.A.Addr)
+				case *dns.AAAA:
+					if qtype != dns.TypeAAAA {
+						return nil, 0, fmt.Errorf("unexpected answer type")
+					}
+					addresses = append(addresses, a.AAAA.Addr)
+				default:
+					return nil, 0, fmt.Errorf("unsupported answer")
+				}
+			}
+			if target == "" {
+				if len(records) != 0 {
+					return nil, 0, fmt.Errorf("unrelated answers")
+				}
+				for _, addr := range addresses {
+					if err := check(addr); err != nil {
+						return nil, 0, err
+					}
+				}
+				return addresses, dns.RcodeSuccess, nil
+			}
+			aliases++
+			if aliases > maxAliases || seen[target] {
+				return nil, 0, fmt.Errorf("alias loop or limit")
+			}
+			seen[target] = true
+			current = target
+			followed = true
+		}
+		if len(records) != 0 {
+			return nil, 0, fmt.Errorf("unrelated answers")
+		}
+		if !followed {
+			return nil, dns.RcodeSuccess, nil
+		}
+		var err error
+		reply, err = follow(current)
+		if err != nil {
+			return nil, 0, err
 		}
 	}
-	return addresses, nil
-}
-func privateAddresses(reply *dns.Msg, n Network, iface string, qtype uint16) ([]netip.Addr, error) {
-	addresses, err := answerAddresses(reply, qtype)
-	if err != nil {
-		return nil, err
-	}
-	for _, addr := range addresses {
-		if !AddressInNetwork(n, addr) {
-			return nil, fmt.Errorf("address outside network")
-		}
-		if err := VerifyEgress(addr, iface); err != nil {
-			return nil, err
-		}
-	}
-	return addresses, nil
 }
 
 // candidateInterfaces reads interface state without sending network traffic.

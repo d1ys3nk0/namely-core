@@ -558,3 +558,188 @@ func TestResolverPinsSelectedNetworkAcrossFamilies(t *testing.T) {
 	}
 
 }
+
+func TestResolveFollowsPrivateCNAMEOnSameResolver(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var names []string
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		name := q.Question[0].Header().Name
+		mu.Lock()
+		names = append(names, name)
+		mu.Unlock()
+		r := dnsutil.SetReply(q)
+		switch name {
+		case "control.test.":
+			r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.7")}}}
+		case "app.private.test.":
+			r.Answer = []dns.RR{&dns.CNAME{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, CNAME: rdata.CNAME{Target: "target.private.test."}}}
+		case "target.private.test.", "wild.private.test.":
+			r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.1")}}}
+		case "bad.private.test.":
+			r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.1")}}, &dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr("10.0.0.1")}}}
+		default:
+			r.Rcode = dns.RcodeNameError
+		}
+		_ = r.Pack()
+		_, _ = io.Copy(w, r)
+	})}
+	go srv.ListenAndServe()
+	defer srv.Shutdown(context.Background())
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks:\n  - name: first\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8]\nroutes:\n  - domain: '*.example.test'\n    via: {first: '*.private.test'}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": pc.LocalAddr().String()}, Timeout: time.Second}).Resolve(context.Background(), "App.Example.Test", dns.TypeA)
+	if err != nil || result.Name != "app.example.test" || result.Rcode != dns.RcodeSuccess || len(result.Addresses) != 1 || result.Addresses[0] != netip.MustParseAddr("127.0.0.1") {
+		t.Fatalf("result %+v, %v", result, err)
+	}
+	for _, tc := range []struct {
+		name string
+		code uint16
+	}{{"wild.example.test", dns.RcodeSuccess}, {"bad.example.test", dns.RcodeServerFailure}} {
+		value, err := NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": pc.LocalAddr().String()}, Timeout: time.Second}).Resolve(context.Background(), tc.name, dns.TypeA)
+		if err != nil || value.Rcode != tc.code || (tc.code != dns.RcodeSuccess && len(value.Addresses) != 0) {
+			t.Fatalf("%s: %+v, %v", tc.name, value, err)
+		}
+	}
+	mu.Lock()
+	got := strings.Join(names, ",")
+	mu.Unlock()
+	if got != "control.test.,app.private.test.,target.private.test.,control.test.,wild.private.test.,control.test.,bad.private.test." {
+		t.Fatalf("queries %s", got)
+	}
+}
+
+func TestResolveCNAMEAndAnswerSafety(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	for _, tc := range []struct {
+		name  string
+		want  uint16
+		count int
+	}{
+		{"complete chain", dns.RcodeSuccess, 1}, {"loop", dns.RcodeServerFailure, 2}, {"long chain", dns.RcodeServerFailure, 9}, {"mixed alias and address", dns.RcodeServerFailure, 1}, {"mixed addresses", dns.RcodeServerFailure, 1}, {"wildcard owner", dns.RcodeServerFailure, 1}, {"wildcard target", dns.RcodeServerFailure, 1}, {"unrelated answer", dns.RcodeServerFailure, 1}, {"nxdomain alias", dns.RcodeServerFailure, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			count := 0
+			srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+				name := q.Question[0].Header().Name
+				mu.Lock()
+				count++
+				n := count
+				mu.Unlock()
+				r := dnsutil.SetReply(q)
+				alias := func(owner, target string) dns.RR {
+					return &dns.CNAME{Hdr: dns.Header{Name: owner, Class: dns.ClassINET, TTL: 30}, CNAME: rdata.CNAME{Target: target}}
+				}
+				address := func(owner, ip string) dns.RR {
+					return &dns.A{Hdr: dns.Header{Name: owner, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr(ip)}}
+				}
+				switch tc.name {
+				case "complete chain":
+					r.Answer = []dns.RR{address("target.test.", "8.8.8.8"), alias(name, "target.test.")}
+				case "loop":
+					target := "target.test."
+					if n == 2 {
+						target = "app.example.test."
+					}
+					r.Answer = []dns.RR{alias(name, target)}
+				case "long chain":
+					r.Answer = []dns.RR{alias(name, fmt.Sprintf("n%d.test.", n))}
+				case "mixed alias and address":
+					r.Answer = []dns.RR{alias(name, "target.test."), address(name, "8.8.8.8")}
+				case "mixed addresses":
+					r.Answer = []dns.RR{address(name, "8.8.8.8"), address(name, "10.0.0.1")}
+				case "wildcard owner":
+					r.Answer = []dns.RR{address("*.example.test.", "8.8.8.8")}
+				case "wildcard target":
+					r.Answer = []dns.RR{alias(name, "*.example.test.")}
+				case "nxdomain alias":
+					r.Rcode = dns.RcodeNameError
+					r.Answer = []dns.RR{alias(name, "target.test.")}
+				case "unrelated answer":
+					r.Answer = []dns.RR{alias(name, "target.test."), address("other.test.", "8.8.8.8")}
+				}
+				_ = r.Pack()
+				_, _ = io.Copy(w, r)
+			})}
+			go srv.ListenAndServe()
+			defer srv.Shutdown(context.Background())
+			p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := NewResolver(p, ResolveOptions{PublicEndpoint: pc.LocalAddr().String(), PublicInterface: iface, Timeout: time.Second}).Resolve(context.Background(), "App.Example.Test", dns.TypeA)
+			if err != nil || got.Name != "app.example.test" || got.Rcode != tc.want {
+				t.Fatalf("result %+v, %v", got, err)
+			}
+			if tc.want == dns.RcodeSuccess && (len(got.Addresses) != 1 || got.Addresses[0] != netip.MustParseAddr("8.8.8.8")) {
+				t.Fatalf("addresses %+v", got)
+			}
+			if tc.want != dns.RcodeSuccess && len(got.Addresses) != 0 {
+				t.Fatalf("unsafe address forwarded: %+v", got)
+			}
+			mu.Lock()
+			observed := count
+			mu.Unlock()
+			if observed != tc.count {
+				t.Fatalf("queries %d want %d", observed, tc.count)
+			}
+		})
+	}
+}
+
+func TestResolveRejectsNonPublicIPv6(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	for _, ip := range []string{"::1", "fc00::1", "fe80::1", "2001:db8::1", "4000::1"} {
+		t.Run(ip, func(t *testing.T) {
+			pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+				r := dnsutil.SetReply(q)
+				r.Answer = []dns.RR{&dns.AAAA{Hdr: dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 30}, AAAA: rdata.AAAA{Addr: netip.MustParseAddr(ip)}}}
+				_ = r.Pack()
+				_, _ = io.Copy(w, r)
+			})}
+			go srv.ListenAndServe()
+			defer srv.Shutdown(context.Background())
+			p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := Resolve(context.Background(), p, "app.example.test", dns.TypeAAAA, ResolveOptions{PublicEndpoint: pc.LocalAddr().String(), PublicInterface: iface})
+			if err != nil || got.Rcode != dns.RcodeServerFailure || len(got.Addresses) != 0 {
+				t.Fatalf("unsafe address: %+v, %v", got, err)
+			}
+		})
+	}
+}
