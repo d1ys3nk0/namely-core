@@ -35,3 +35,7 @@ routes:
 ```
 
 Profiles reject unknown fields, including obsolete `zones` and `sources`, duplicate mapping keys, undeclared networks, invalid addresses and unbound wildcard rewrites. Each network requires exactly one gateway MAC or DNS-record identity and at least one CIDR. The YAML parser `gopkg.in/yaml.v3` v3.0.1 is licensed under MIT and Apache 2.0; its upstream license files apply to redistribution.
+
+## Network checks
+
+The experimental `VerifyNetworkIdentity`, `AddressInNetwork`, and `VerifyEgress` helpers are independent checks; the lookup proof does not yet use them to select a network. DNS-record identity queries the configured literal resolver directly on the specified interface. Gateway identity is supported on macOS through the interface-scoped default route and neighbor cache. An absent neighbor entry fails closed; the check does not send an endpoint probe to populate it. Other platforms currently reject gateway identity. Route verification asks the operating system which interface it selects for the address; it does not probe the destination. These checks do not authenticate a network against spoofing.

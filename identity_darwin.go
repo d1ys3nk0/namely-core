@@ -13,11 +13,15 @@ import (
 
 var gatewayHardwareAddress = darwinGatewayHardwareAddress
 
+var gatewayCommand = func(ctx context.Context, path string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, path, args...).Output()
+}
+
 func darwinGatewayHardwareAddress(ctx context.Context, iface string) (net.HardwareAddr, error) {
 	if _, err := net.InterfaceByName(iface); err != nil {
 		return nil, err
 	}
-	out, err := exec.CommandContext(ctx, "/sbin/route", "-n", "get", "-inet", "-ifscope", iface, "default").Output()
+	out, err := gatewayCommand(ctx, "/sbin/route", "-n", "get", "-inet", "-ifscope", iface, "default")
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +42,7 @@ func darwinGatewayHardwareAddress(ctx context.Context, iface string) (net.Hardwa
 	if err != nil || !ip.Is4() || selected != iface {
 		return nil, fmt.Errorf("no scoped IPv4 gateway on interface")
 	}
-	out, err = exec.CommandContext(ctx, "/usr/sbin/arp", "-n", "-i", iface, ip.String()).Output()
+	out, err = gatewayCommand(ctx, "/usr/sbin/arp", "-n", "-i", iface, ip.String())
 	if err != nil {
 		return nil, err
 	}
