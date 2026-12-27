@@ -389,3 +389,172 @@ func TestResolveRejectsUnrelatedAnswerOwner(t *testing.T) {
 		t.Fatalf("unrelated answer: %+v", got)
 	}
 }
+
+func TestResolverPinsSelectedNetworkAcrossFamilies(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	var mu sync.Mutex
+	var serviceQueries []string
+	flip := true
+	start := func(label string) string {
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+			name := q.Question[0].Header().Name
+			r := dnsutil.SetReply(q)
+			if name == "control.test." {
+				r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 60}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.7")}}}
+			} else {
+				mu.Lock()
+				serviceQueries = append(serviceQueries, label)
+				count := len(serviceQueries)
+				shouldFlip := flip
+				mu.Unlock()
+				if label == "first" && shouldFlip && count > 1 {
+					r.Rcode = dns.RcodeNameError
+				} else if dns.RRToType(q.Question[0]) == dns.TypeA {
+					r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 60}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.1")}}}
+				} else if label == "second" {
+					r.Answer = []dns.RR{&dns.AAAA{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 60}, AAAA: rdata.AAAA{Addr: netip.MustParseAddr("::1")}}}
+				}
+			}
+			_ = r.Pack()
+			_, _ = io.Copy(w, r)
+		})}
+		go srv.ListenAndServe()
+		t.Cleanup(func() { srv.Shutdown(context.Background()) })
+		return pc.LocalAddr().String()
+	}
+	first, second := start("first"), start("second")
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks:\n  - name: first\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8]\n  - name: second\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8, '::1/128']\nroutes:\n  - domain: '*.example.test'\n    via: {first: '*.one.test', second: '*.two.test'}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, order := range [][]uint16{{dns.TypeA, dns.TypeAAAA}, {dns.TypeAAAA, dns.TypeA}} {
+		mu.Lock()
+		serviceQueries = nil
+		mu.Unlock()
+		resolver := NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": first, "second": second}, Timeout: time.Second})
+		for i, typ := range order {
+			result, err := resolver.Resolve(context.Background(), "app.example.test", typ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 && result.Rcode != dns.RcodeSuccess {
+				t.Fatalf("first response: %+v", result)
+			}
+			if i == 0 && typ == dns.TypeAAAA && len(result.Addresses) != 0 {
+				t.Fatalf("IPv4-only network returned AAAA: %+v", result)
+			}
+			if i == 1 && result.Rcode != dns.RcodeNameError {
+				t.Fatalf("selected source response: %+v", result)
+			}
+		}
+		mu.Lock()
+		got := strings.Join(serviceQueries, ",")
+		mu.Unlock()
+		if got != "first,first" {
+			t.Fatalf("families used different sources: %s", got)
+		}
+	}
+	mu.Lock()
+	serviceQueries = nil
+	mu.Unlock()
+	resolver := NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": first, "second": second}, Timeout: time.Second})
+	var wg sync.WaitGroup
+	for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		wg.Add(1)
+		go func(typ uint16) {
+			defer wg.Done()
+			if _, err := resolver.Resolve(context.Background(), "app.example.test", typ); err != nil {
+				t.Errorf("parallel resolve: %v", err)
+			}
+		}(typ)
+	}
+	wg.Wait()
+	mu.Lock()
+	got := strings.Join(serviceQueries, ",")
+	mu.Unlock()
+	if got != "first,first" {
+		t.Fatalf("parallel families used different sources: %s", got)
+	}
+
+	// With a stable IPv4-only first network, NODATA is decisive in either order.
+	for _, order := range [][]uint16{{dns.TypeA, dns.TypeAAAA}, {dns.TypeAAAA, dns.TypeA}} {
+		mu.Lock()
+		serviceQueries = nil
+		flip = false
+		mu.Unlock()
+		resolver := NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": first, "second": second}, Timeout: time.Second})
+		for _, typ := range order {
+			result, err := resolver.Resolve(context.Background(), "app.example.test", typ)
+			if err != nil || result.Rcode != dns.RcodeSuccess {
+				t.Fatalf("result %+v, %v", result, err)
+			}
+			if typ == dns.TypeAAAA && len(result.Addresses) != 0 {
+				t.Fatalf("IPv4-only network returned AAAA: %+v", result)
+			}
+			if typ == dns.TypeA && (len(result.Addresses) != 1 || result.Addresses[0] != netip.MustParseAddr("127.0.0.1")) {
+				t.Fatalf("IPv4 answer: %+v", result)
+			}
+		}
+		mu.Lock()
+		trace := strings.Join(serviceQueries, ",")
+		mu.Unlock()
+		if trace != "first,first" {
+			t.Fatalf("NODATA fell through: %s", trace)
+		}
+	}
+
+	mu.Lock()
+	serviceQueries = nil
+	flip = false
+	mu.Unlock()
+	resolver = NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": first, "second": second}, Timeout: time.Second})
+	for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		wg.Add(1)
+		go func(typ uint16) {
+			defer wg.Done()
+			result, err := resolver.Resolve(context.Background(), "app.example.test", typ)
+			if err != nil || result.Rcode != dns.RcodeSuccess || (typ == dns.TypeAAAA && len(result.Addresses) != 0) {
+				t.Errorf("parallel result %+v, %v", result, err)
+			}
+		}(typ)
+	}
+	wg.Wait()
+	mu.Lock()
+	got = strings.Join(serviceQueries, ",")
+	mu.Unlock()
+	if got != "first,first" {
+		t.Fatalf("parallel NODATA fell through: %s", got)
+	}
+
+	// A later lookup after the source lease expires may select a different network.
+	mu.Lock()
+	serviceQueries = nil
+	flip = true
+	mu.Unlock()
+	resolver = NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": first, "second": second}, Timeout: time.Second})
+	if _, err := resolver.Resolve(context.Background(), "app.example.test", dns.TypeA); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	after, err := resolver.Resolve(context.Background(), "app.example.test", dns.TypeA)
+	if err != nil || after.Rcode != dns.RcodeSuccess {
+		t.Fatalf("after expiry: %+v, %v", after, err)
+	}
+	mu.Lock()
+	got = strings.Join(serviceQueries, ",")
+	mu.Unlock()
+	if got != "first,first,second" {
+		t.Fatalf("source lease did not expire: %s", got)
+	}
+
+}

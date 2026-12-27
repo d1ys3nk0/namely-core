@@ -34,8 +34,69 @@ type Resolution struct {
 	Addresses []netip.Addr
 }
 
+// Resolver retains a short-lived source choice for related questions. It does not cache answers.
+type Resolver struct {
+	profile Profile
+	options ResolveOptions
+	gate    chan struct{}
+	choices map[string]sourceChoice
+}
+type sourceChoice struct {
+	source  string
+	expires time.Time
+}
+
+const sourceLease = time.Second
+const maxSourceChoices = 1024
+const publicSource = "\x00public"
+
+// NewResolver constructs an independent resolver. The profile and options must not be mutated while in use.
+func NewResolver(p Profile, opts ResolveOptions) *Resolver {
+	return &Resolver{profile: p, options: opts, gate: make(chan struct{}, 1), choices: make(map[string]sourceChoice)}
+}
+
+// Resolve keeps both address families on the same recently selected source.
+func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Resolution, error) {
+	select {
+	case r.gate <- struct{}{}:
+		defer func() { <-r.gate }()
+	case <-ctx.Done():
+		return Resolution{}, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return Resolution{}, err
+	}
+	key := canonical(name)
+	now := time.Now()
+	choice := r.choices[key]
+	if !now.Before(choice.expires) {
+		delete(r.choices, key)
+		choice = sourceChoice{}
+	}
+	var source string
+	result, err := resolve(ctx, r.profile, name, qtype, r.options, choice.source, &source)
+	if err == nil && source != "" && choice.source == "" {
+		if len(r.choices) >= maxSourceChoices {
+			var oldest string
+			var expiry time.Time
+			for k, v := range r.choices {
+				if expiry.IsZero() || v.expires.Before(expiry) {
+					oldest, expiry = k, v.expires
+				}
+			}
+			delete(r.choices, oldest)
+		}
+		r.choices[key] = sourceChoice{source: source, expires: time.Now().Add(sourceLease)}
+	}
+	return result, err
+}
+
 // Resolve selects one configured route and resolves an A or AAAA question.
 func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions) (Resolution, error) {
+	return resolve(ctx, p, name, qtype, opts, "", nil)
+}
+
+func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions, selected string, source *string) (Resolution, error) {
 	candidates, err := p.MatchRoute(name)
 	if err != nil {
 		return Resolution{}, err
@@ -57,6 +118,9 @@ func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		}
 	}
 	for _, c := range candidates {
+		if selected != "" && selected != c.Network {
+			continue
+		}
 		var n Network
 		for _, x := range p.Networks {
 			if x.Name == c.Network {
@@ -95,6 +159,10 @@ func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 				return result, nil
 			}
 			if reply.Rcode == dns.RcodeNameError {
+				if selected != "" {
+					result.Rcode = dns.RcodeNameError
+					return result, nil
+				}
 				break
 			}
 			addresses, e := privateAddresses(reply, n, iface, qtype)
@@ -102,9 +170,15 @@ func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 				return result, nil
 			}
 			result.Rcode = dns.RcodeSuccess
+			if source != nil {
+				*source = c.Network
+			}
 			result.Addresses = addresses
 			return result, nil
 		}
+	}
+	if selected != "" && selected != publicSource {
+		return result, nil
 	}
 	query := dnsutil.SetQuestion(new(dns.Msg), name+".", qtype)
 	call, cancel := context.WithTimeout(ctx, timeout)
@@ -158,6 +232,9 @@ func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		return result, nil
 	}
 	result.Rcode = reply.Rcode
+	if source != nil && (reply.Rcode == dns.RcodeSuccess || reply.Rcode == dns.RcodeNameError) {
+		*source = publicSource
+	}
 	if reply.Rcode == dns.RcodeSuccess {
 		result.Addresses, err = answerAddresses(reply, qtype)
 		for _, addr := range result.Addresses {
@@ -167,6 +244,9 @@ func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		}
 		if err != nil {
 			result.Rcode = dns.RcodeServerFailure
+			if source != nil {
+				*source = ""
+			}
 			result.Addresses = nil
 		}
 	}
