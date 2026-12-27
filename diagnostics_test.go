@@ -132,3 +132,28 @@ func TestExplanationForJoinedRequests(t *testing.T) {
 		t.Fatal("explanations share mutable events")
 	}
 }
+
+func TestExplanationShowsReusedPublicLease(t *testing.T) {
+	endpoint, iface := cacheFixture(t, func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) { cacheReply(w, q, dns.RcodeSuccess, 30) })
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewResolver(p, ResolveOptions{PublicEndpoint: endpoint, PublicInterface: iface})
+	if _, _, err := r.ResolveWithDiagnostics(context.Background(), "lease.example.test", dns.TypeA); err != nil {
+		t.Fatal(err)
+	}
+	_, d, err := r.ResolveWithDiagnostics(context.Background(), "lease.example.test", dns.TypeAAAA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, event := range d.Events {
+		if event.Public && event.Cause == "lease_selected" {
+			found = true
+		}
+	}
+	if !found || !d.SelectedPublic {
+		t.Fatalf("missing public lease decision: %+v", d)
+	}
+}

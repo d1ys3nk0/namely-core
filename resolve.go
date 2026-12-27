@@ -545,7 +545,9 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		return result, nil
 	}
 	if diag != nil {
-		if len(candidates) > 0 {
+		if selected == publicSource {
+			diag.event(publicSource, "lease_selected")
+		} else if len(candidates) > 0 {
 			diag.event(publicSource, "fallback")
 		}
 		diag.SelectedNetwork = "public"
