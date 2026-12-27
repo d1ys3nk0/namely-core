@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -55,6 +56,8 @@ func TestPortableModesSharePublicPolicy(t *testing.T) {
 		switch name {
 		case "positive.example.test.":
 			m.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, A: rdata.A{Addr: netip.MustParseAddr("8.8.8.8")}}}
+		case "ipv6.example.test.":
+			m.Answer = []dns.RR{&dns.AAAA{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 30}, AAAA: rdata.AAAA{Addr: netip.MustParseAddr("2001:4860:4860::8888")}}}
 		case "absent.example.test.":
 			m.Rcode = dns.RcodeNameError
 		case "failure.example.test.":
@@ -79,12 +82,16 @@ func TestPortableModesSharePublicPolicy(t *testing.T) {
 		name    string
 		rcode   uint16
 		address string
-	}{{"positive", 0, "8.8.8.8"}, {"absent", 3, ""}, {"failure", 2, ""}} {
+		qtype   uint16
+	}{{"positive", 0, "8.8.8.8", dns.TypeA}, {"ipv6", 0, "2001:4860:4860::8888", dns.TypeAAAA}, {"nodata", 0, "", dns.TypeA}, {"absent", 3, "", dns.TypeA}, {"failure", 2, "", dns.TypeA}} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := tc.name + ".example.test"
-			direct, err := namely.NewResolver(p, opts).Resolve(context.Background(), name, 1)
+			direct, err := namely.NewResolver(p, opts).Resolve(context.Background(), name, tc.qtype)
 			if err != nil || direct.Rcode != tc.rcode {
 				t.Fatalf("direct: %+v %v", direct, err)
+			}
+			if tc.address == "" && len(direct.Addresses) != 0 {
+				t.Fatalf("direct unexpected addresses: %v", direct.Addresses)
 			}
 			if tc.address != "" && (len(direct.Addresses) != 1 || direct.Addresses[0].String() != tc.address) {
 				t.Fatalf("direct addresses: %v", direct.Addresses)
@@ -96,20 +103,23 @@ func TestPortableModesSharePublicPolicy(t *testing.T) {
 					t.Fatal(err)
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-				msg, err := adapter.Exchange(ctx, network, s.Addr(), iface, dnsutil.SetQuestion(new(dns.Msg), name+".", dns.TypeA))
+				msg, err := adapter.Exchange(ctx, network, s.Addr(), iface, dnsutil.SetQuestion(new(dns.Msg), name+".", tc.qtype))
 				cancel()
 				_ = s.Close()
 				if err != nil || msg.Rcode != tc.rcode {
 					t.Fatalf("%s: %+v %v", network, msg, err)
 				}
+				if tc.address == "" && len(msg.Answer) != 0 {
+					t.Fatalf("%s unexpected answer: %v", network, msg.Answer)
+				}
 				if tc.address != "" {
-					if len(msg.Answer) != 1 || msg.Answer[0].(*dns.A).A.Addr.String() != tc.address {
+					if len(msg.Answer) != 1 || !strings.Contains(msg.Answer[0].String(), tc.address) {
 						t.Fatalf("%s answer: %v", network, msg.Answer)
 					}
 				}
 			}
 			var out, errout bytes.Buffer
-			code := cli.RunWithOptions(context.Background(), []string{"lookup", "-config", path, name}, &out, &errout, "test", opts)
+			code := cli.RunWithOptions(context.Background(), []string{"lookup", "-config", path, "-type", map[uint16]string{dns.TypeA: "A", dns.TypeAAAA: "AAAA"}[tc.qtype], name}, &out, &errout, "test", opts)
 			if (tc.rcode == 0) != (code == 0) || !strings.Contains(out.String(), fmt.Sprintf("rcode %d", tc.rcode)) || tc.address != "" && !strings.Contains(out.String(), tc.address) {
 				t.Fatalf("cli code=%d output=%q error=%q", code, out.String(), errout.String())
 			}
@@ -152,6 +162,10 @@ func TestPortableModesSelectTheSamePrivateNetwork(t *testing.T) {
 			m := dnsutil.SetReply(q)
 			if name == "control.test." {
 				m.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 1}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.7")}}}
+			} else if name == "failure.one.test." {
+				m.Rcode = dns.RcodeServerFailure
+			} else if name == "invalid.one.test." {
+				m.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 1}, A: rdata.A{Addr: netip.MustParseAddr("192.0.2.8")}}}
 			} else if answer {
 				m.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 1}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.8")}}}
 			} else {
@@ -175,42 +189,53 @@ func TestPortableModesSelectTheSamePrivateNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := namely.ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": first, "second": second}, PublicEndpoint: public, PublicInterface: iface}
-	for _, mode := range []string{"direct", "udp", "tcp", "cli"} {
-		t.Run(mode, func(t *testing.T) {
-			r := namely.NewResolver(p, opts)
-			switch mode {
-			case "direct":
-				got, err := r.Resolve(context.Background(), "app.example.test", 1)
-				if err != nil || len(got.Addresses) != 1 || got.Addresses[0].String() != "127.0.0.8" {
-					t.Fatalf("%+v %v", got, err)
+	for _, tc := range []struct {
+		name           string
+		rcode          uint16
+		address, trace string
+	}{
+		{"app", 0, "127.0.0.8", "first:control.test.,first:app.one.test.,second:control.test.,second:app.two.test."},
+		{"failure", 2, "", "first:control.test.,first:failure.one.test."},
+		{"invalid", 2, "", "first:control.test.,first:invalid.one.test."},
+	} {
+		for _, mode := range []string{"direct", "udp", "tcp", "cli"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				name := tc.name + ".example.test"
+				r := namely.NewResolver(p, opts)
+				switch mode {
+				case "direct":
+					got, err := r.Resolve(context.Background(), name, 1)
+					if err != nil || got.Rcode != tc.rcode || (tc.address == "" && len(got.Addresses) != 0) || (tc.address != "" && (len(got.Addresses) != 1 || got.Addresses[0].String() != tc.address)) {
+						t.Fatalf("%+v %v", got, err)
+					}
+				case "udp", "tcp":
+					s, err := namely.ListenResolver(mode, "127.0.0.1:0", r)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer s.Close()
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					defer cancel()
+					got, err := adapter.Exchange(ctx, mode, s.Addr(), iface, dnsutil.SetQuestion(new(dns.Msg), name+".", dns.TypeA))
+					if err != nil || got.Rcode != tc.rcode || (tc.address == "" && len(got.Answer) != 0) || (tc.address != "" && (len(got.Answer) != 1 || got.Answer[0].(*dns.A).A.Addr.String() != tc.address)) {
+						t.Fatalf("%+v %v", got, err)
+					}
+				case "cli":
+					var out, errout bytes.Buffer
+					if code := cli.RunWithOptions(context.Background(), []string{"lookup", "-config", path, name}, &out, &errout, "test", opts); (code == 0) != (tc.rcode == 0) || !strings.Contains(out.String(), fmt.Sprintf("rcode %d", tc.rcode)) || (tc.address != "" && !strings.Contains(out.String(), tc.address)) {
+						t.Fatalf("%d %q %q", code, out.String(), errout.String())
+					}
 				}
-			case "udp", "tcp":
-				s, err := namely.ListenResolver(mode, "127.0.0.1:0", r)
-				if err != nil {
-					t.Fatal(err)
+				mu.Lock()
+				got := strings.Join(trace, ",")
+				trace = nil
+				mu.Unlock()
+				want := tc.trace
+				if got != want {
+					t.Fatalf("trace %q want %q", got, want)
 				}
-				defer s.Close()
-				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-				defer cancel()
-				got, err := adapter.Exchange(ctx, mode, s.Addr(), iface, dnsutil.SetQuestion(new(dns.Msg), "app.example.test.", dns.TypeA))
-				if err != nil || len(got.Answer) != 1 || got.Answer[0].(*dns.A).A.Addr.String() != "127.0.0.8" {
-					t.Fatalf("%+v %v", got, err)
-				}
-			case "cli":
-				var out, errout bytes.Buffer
-				if code := cli.RunWithOptions(context.Background(), []string{"lookup", "-config", path, "app.example.test"}, &out, &errout, "test", opts); code != 0 || !strings.Contains(out.String(), "127.0.0.8") {
-					t.Fatalf("%d %q %q", code, out.String(), errout.String())
-				}
-			}
-			mu.Lock()
-			got := strings.Join(trace, ",")
-			trace = nil
-			mu.Unlock()
-			want := "first:control.test.,first:app.one.test.,second:control.test.,second:app.two.test."
-			if got != want {
-				t.Fatalf("trace %q want %q", got, want)
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -257,7 +282,7 @@ func TestPortableCancellationStopsPendingWork(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			result := make(chan struct{})
+			result := make(chan error, 1)
 			r := namely.NewResolver(p, opts)
 			var s *namely.PolicyServer
 			if mode == "udp" || mode == "tcp" {
@@ -267,15 +292,21 @@ func TestPortableCancellationStopsPendingWork(t *testing.T) {
 				}
 			}
 			go func() {
-				defer close(result)
 				switch mode {
 				case "direct":
-					_, _ = r.Resolve(ctx, "pending.example.test", 1)
+					_, err := r.Resolve(ctx, "pending.example.test", 1)
+					result <- err
 				case "cli":
 					var out, errout bytes.Buffer
-					cli.RunWithOptions(ctx, []string{"lookup", "-config", path, "pending.example.test"}, &out, &errout, "test", opts)
+					code := cli.RunWithOptions(ctx, []string{"lookup", "-config", path, "pending.example.test"}, &out, &errout, "test", opts)
+					if code != 1 || !strings.Contains(errout.String(), context.Canceled.Error()) {
+						result <- fmt.Errorf("code=%d output=%q error=%q", code, out.String(), errout.String())
+					} else {
+						result <- context.Canceled
+					}
 				default:
-					_, _ = adapter.Exchange(ctx, mode, s.Addr(), iface, dnsutil.SetQuestion(new(dns.Msg), "pending.example.test.", dns.TypeA))
+					_, err := adapter.Exchange(ctx, mode, s.Addr(), iface, dnsutil.SetQuestion(new(dns.Msg), "pending.example.test.", dns.TypeA))
+					result <- err
 				}
 			}()
 			select {
@@ -287,13 +318,23 @@ func TestPortableCancellationStopsPendingWork(t *testing.T) {
 				t.Fatal("no upstream query")
 			}
 			if s != nil {
-				if err := s.Close(); err != nil {
-					t.Fatal(err)
+				closed := make(chan error, 1)
+				go func() { closed <- s.Close() }()
+				select {
+				case err := <-closed:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("listener shutdown blocked before client cancellation")
 				}
 			}
 			cancel()
 			select {
-			case <-result:
+			case err := <-result:
+				if (mode == "direct" || mode == "cli") && !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancellation error: %v", err)
+				}
 			case <-time.After(time.Second):
 				t.Fatal("cancellation did not finish")
 			}
