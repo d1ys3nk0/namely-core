@@ -62,7 +62,7 @@ Version 1 YAML is validated strictly; unsupported versions and unknown fields fa
 
 Run `go test -run '^TestSyntheticPerformance$' -count=1 -v` to measure a loopback UDP fixture with a fixed clock and one A record. The cold sample invalidates resolver state before each of 100 queries; the warm sample repeats the cached query 1,000 times. Allocation probes use `testing.AllocsPerRun` (including invalidation in the cold probe). Results depend on hardware, operating system and load, and are not a production latency or resource guarantee.
 
-A baseline on Darwin arm64, Apple M4 Pro, Go 1.27.5 measured cold p50 191.25 µs and p95 340.833 µs, warm p50 84 ns and p95 125 ns, and 606 cold and 2 warm allocations per operation. The cold sample sent 100 upstream requests and the warm sample sent none. The cold allocation probe sent 101 requests, including its warm-up iteration. This fixture does not measure idle CPU or memory footprint.
+A baseline on Darwin arm64, Apple M4 Pro, Go 1.27.5 measured cold p50 191.25 µs and p95 340.833 µs, warm p50 84 ns and p95 125 ns, and 606 cold and 2 warm allocations per operation. The cold sample sent 100 upstream requests and the warm sample sent none. The cold allocation probe sent 101 requests, including its warm-up iteration. This fixture does not measure idle CPU or memory footprint. After diagnostics were added, the same fixture measured cold p50 189.125 µs and p95 290.166 µs, warm p50 83 ns and p95 125 ns, with 608 cold and 2 warm allocations per operation; upstream counts remained 100 cold and zero warm.
 
 ## Opt-in diagnostics
 
