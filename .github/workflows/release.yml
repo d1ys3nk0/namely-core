@@ -28,4 +28,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/namely-release/* --verify-tag --generate-notes --prerelease
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          Experimental release candidate. macOS and VPN qualification is incomplete.
+          Archives are unsigned and not notarized. SHA256SUMS detects corruption but
+          does not authenticate the publisher. Verify checksums before use.
+          If the release is faulty, stop using it and restore the previous approved
+          binary or remove the CLI. Public withdrawal or replacement needs separate
+          approval; do not move an existing tag.
+          NOTES
+          scripts/release.sh check-remote-tag origin "$GITHUB_REF_NAME" "$(git rev-parse HEAD)"
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/namely-release/* --verify-tag --notes-file "$RUNNER_TEMP/release-notes.md" --prerelease

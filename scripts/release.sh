@@ -15,6 +15,16 @@ if not re.fullmatch(pattern, ref):
     sys.exit('publication requires a semantic version tag')
 PY
     ;;
+  check-remote-tag)
+    remote=${2:?remote required}; tag=${3:?tag required}; expected=${4:?revision required}
+    "$0" check-tag "refs/tags/$tag"
+    refs=$(git ls-remote "$remote" "refs/tags/$tag" "refs/tags/$tag^{}")
+    actual=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$tag" '$2 == ref {base=$1} $2 == ref "^{}" {peeled=$1} END {if (peeled) print peeled; else print base}')
+    if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
+      echo 'remote tag missing or does not point to built revision' >&2
+      exit 1
+    fi
+    ;;
   build)
     version=${2:?usage: release.sh build VERSION OUTPUT_DIRECTORY}
     output=${3:?usage: release.sh build VERSION OUTPUT_DIRECTORY}
