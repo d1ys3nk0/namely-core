@@ -1,6 +1,6 @@
 # Namely Core
 
-Namely Core is an experimental portable DNS runtime. This initial proof runs a synthetic A lookup directly or through a UDP or TCP listener without changing system DNS. It is not a production resolver: routing, identity, complete DNS semantics, full response validation, and caching are not implemented. Its Go API is experimental and may change without compatibility guarantees.
+Namely Core is an experimental portable DNS runtime. This initial proof runs a synthetic A lookup directly or through a UDP or TCP listener without changing system DNS. It is not a production resolver: complete DNS semantics, full response validation, and caching are not implemented. Its Go API is experimental and may change without compatibility guarantees.
 
 Run the same commands as CI:
 
@@ -39,3 +39,9 @@ Profiles reject unknown fields, including obsolete `zones` and `sources`, duplic
 ## Network checks
 
 The experimental `VerifyNetworkIdentity`, `AddressInNetwork`, and `VerifyEgress` helpers are independent checks; the lookup proof does not yet use them to select a network. DNS-record identity queries the configured literal resolver directly on the specified interface. Gateway identity is supported on macOS through the interface-scoped default route and neighbor cache. An absent neighbor entry fails closed; the check does not send an endpoint probe to populate it. Other platforms currently reject gateway identity. Route verification asks the operating system which interface it selects for the address; it does not probe the destination. These checks do not authenticate a network against spoofing.
+
+## Ordered resolution
+
+`Resolve` combines a validated profile with live interface discovery. It tests each selected network's identity on available interfaces before sending the rewritten service name, in profile network order. NXDOMAIN advances to the next eligible network; NODATA stops. Confirmed upstream errors and address or egress failures return SERVFAIL. The result names the original canonical query and contains A or AAAA addresses. No application endpoint is probed. No system DNS settings are changed.
+
+For a hostname-based public DoH resolver, provide its literal IP and port in `ResolveOptions.PublicBootstrap`; TLS still validates the configured hostname. Literal public DNS resolvers use the operating system route to select an interface. Embedders may supply transient interface candidates and resolver endpoints through options; endpoint IPs must match the profile. The profile format does not require an interface inventory. The current direct resolver accepts only A and AAAA, does not yet support CNAME or other answer records, and does not provide complete response validation or caching. Private network resolvers must be literal IP addresses. These experimental interfaces are not yet wired to the proof listener.

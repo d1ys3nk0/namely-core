@@ -1,0 +1,201 @@
+package namely
+
+import (
+	"context"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
+	"codeberg.org/miekg/dns/rdata"
+)
+
+func TestResolveUnmatchedGoesDirectlyPublic(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries := make(chan string, 1)
+	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		queries <- q.Question[0].Header().Name
+		r := dnsutil.SetReply(q)
+		r.Rcode = dns.RcodeNameError
+		_ = r.Pack()
+		_, _ = io.Copy(w, r)
+	})}
+	go srv.ListenAndServe()
+	defer srv.Shutdown(context.Background())
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := Resolve(ctx, p, "Absent.Example.Test", 1, ResolveOptions{PublicEndpoint: pc.LocalAddr().String(), PublicInterface: iface})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Rcode != dns.RcodeNameError {
+		t.Fatalf("rcode %d", result.Rcode)
+	}
+	if got := <-queries; got != "absent.example.test." {
+		t.Fatalf("query %s", got)
+	}
+}
+
+func TestResolveOrderedNetworks(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("interface binding unsupported")
+	}
+	iface := "lo0"
+	if runtime.GOOS == "linux" {
+		iface = "lo"
+	}
+	cases := []struct {
+		name, route, first, second, want string
+		code                             uint16
+	}{
+		{"second only", "second: '*.two.test'", "ok", "ok", "second:control.test.,second:app.two.test.", dns.RcodeSuccess},
+		{"nxdomain advances", "first: '*.one.test', second: '*.two.test'", "nxdomain", "ok", "first:control.test.,first:app.one.test.,second:control.test.,second:app.two.test.", dns.RcodeSuccess},
+		{"exhausted uses canonical public", "first: '*.one.test', second: '*.two.test'", "nxdomain", "nxdomain", "first:control.test.,first:app.one.test.,second:control.test.,second:app.two.test.,public:app.example.test.", dns.RcodeNameError},
+		{"nodata stops", "first: '*.one.test', second: '*.two.test'", "nodata", "ok", "first:control.test.,first:app.one.test.", dns.RcodeSuccess},
+		{"servfail stops", "first: '*.one.test', second: '*.two.test'", "servfail", "ok", "first:control.test.,first:app.one.test.", dns.RcodeServerFailure},
+		{"timeout stops", "first: '*.one.test', second: '*.two.test'", "timeout", "ok", "first:control.test.,first:app.one.test.", dns.RcodeServerFailure},
+		{"outside range stops", "first: '*.one.test', second: '*.two.test'", "outside", "ok", "first:control.test.,first:app.one.test.", dns.RcodeServerFailure},
+		{"wrong route stops", "first: '*.one.test', second: '*.two.test'", "wrongroute", "ok", "first:control.test.,first:app.one.test.", dns.RcodeServerFailure},
+		{"unavailable skips", "first: '*.one.test', second: '*.two.test'", "unavailable", "ok", "first:control.test.,second:control.test.,second:app.two.test.", dns.RcodeSuccess},
+		{"empty mapping shadows wildcard", "", "ok", "ok", "public:app.example.test.", dns.RcodeNameError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var trace []string
+			start := func(label, behavior string) string {
+				pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+					name := q.Question[0].Header().Name
+					mu.Lock()
+					trace = append(trace, label+":"+name)
+					mu.Unlock()
+					r := dnsutil.SetReply(q)
+					if name == "control.test." {
+						if behavior == "unavailable" {
+							r.Rcode = dns.RcodeNameError
+						} else {
+							r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 1}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.7")}}}
+						}
+					} else {
+						switch behavior {
+						case "nxdomain":
+							r.Rcode = dns.RcodeNameError
+						case "servfail":
+							r.Rcode = dns.RcodeServerFailure
+						case "timeout":
+							return
+						case "nodata":
+						default:
+							address := "127.0.0.1"
+							if behavior == "outside" {
+								address = "10.0.0.1"
+							}
+							if behavior == "wrongroute" {
+								address = "192.0.2.1"
+							}
+							r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 1}, A: rdata.A{Addr: netip.MustParseAddr(address)}}}
+						}
+					}
+					_ = r.Pack()
+					_, _ = io.Copy(w, r)
+				})}
+				go srv.ListenAndServe()
+				t.Cleanup(func() { srv.Shutdown(context.Background()) })
+				return pc.LocalAddr().String()
+			}
+			first := start("first", tc.first)
+			second := start("second", tc.second)
+			public := start("public", "nxdomain")
+			source := fmt.Sprintf("version: 1\nresolver: 127.0.0.1\nnetworks:\n  - name: first\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8, 192.0.2.0/24]\n  - name: second\n    resolver: 127.0.0.1\n    identity: {dns_record: {name: control.test, value: 127.0.0.7}}\n    cidrs: [127.0.0.0/8]\nroutes:\n  - domain: '*.example.test'\n    via: {%s}\n  - domain: '*.example.test'\n    via: {first: '*.late.test'}\n", tc.route)
+			p, err := ParseProfile(strings.NewReader(source))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			got, err := Resolve(ctx, p, "App.Example.Test.", dns.TypeA, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": first, "second": second}, PublicEndpoint: public, PublicInterface: iface, Timeout: 100 * time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Name != "app.example.test" || got.Rcode != tc.code {
+				t.Fatalf("result %+v", got)
+			}
+			mu.Lock()
+			actual := strings.Join(trace, ",")
+			mu.Unlock()
+			if actual != tc.want {
+				t.Fatalf("trace %s, want %s", actual, tc.want)
+			}
+			if tc.code == dns.RcodeSuccess && tc.second != "nodata" && tc.first != "nodata" && len(got.Addresses) != 1 {
+				t.Fatalf("addresses %v", got.Addresses)
+			}
+		})
+	}
+}
+
+func TestResolvePublicDoH(t *testing.T) {
+	queries := make(chan string, 1)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wire, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		q := &dns.Msg{Data: append(make([]byte, 2), wire...)}
+		if err = q.Unpack(); err != nil {
+			t.Error(err)
+			return
+		}
+		queries <- q.Question[0].Header().Name
+		reply := dnsutil.SetReply(q)
+		reply.Rcode = dns.RcodeNameError
+		if err = reply.Pack(); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(reply.Data[2:])
+	}))
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	p, err := ParseProfile(strings.NewReader("version: 1\nresolver: " + srv.URL + "/dns-query\nnetworks: []\nroutes: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Resolve(context.Background(), p, "App.Example.Test", dns.TypeA, ResolveOptions{PublicBootstrap: srv.Listener.Addr().String(), Roots: roots})
+	if err != nil || got.Rcode != dns.RcodeNameError {
+		t.Fatalf("result %+v, %v", got, err)
+	}
+	if q := <-queries; q != "app.example.test." {
+		t.Fatalf("query %q", q)
+	}
+}

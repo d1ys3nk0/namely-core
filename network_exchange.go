@@ -24,7 +24,12 @@ func exchangeNetwork(ctx context.Context, network Network, endpoint, iface strin
 	if err != nil || address.Unmap() != resolver.Unmap() {
 		return nil, false, fmt.Errorf("endpoint does not match network resolver")
 	}
-	if err := VerifyNetworkIdentity(ctx, network, iface); err != nil {
+	if network.Identity.DNSRecord != nil && network.Identity.GatewayMAC == "" {
+		err = VerifyDNSIdentity(ctx, endpoint, iface, *network.Identity.DNSRecord)
+	} else {
+		err = VerifyNetworkIdentity(ctx, network, iface)
+	}
+	if err != nil {
 		return nil, false, err
 	}
 	reply, err := adapter.Exchange(ctx, "udp", endpoint, iface, question)
