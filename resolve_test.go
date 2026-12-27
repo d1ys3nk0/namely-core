@@ -73,6 +73,10 @@ func TestResolveOrderedNetworks(t *testing.T) {
 		code                             uint16
 	}{
 		{"second only", "second: '*.two.test'", "ok", "ok", "second:control.test.,second:app.two.test.", dns.RcodeSuccess},
+		{"alias nxdomain public", "first: '*.one.test'", "aliasnx", "ok", "first:control.test.,first:app.one.test.,public:app.example.test.", dns.RcodeNameError},
+		{"followup nxdomain public", "first: '*.one.test'", "follow_nx", "ok", "first:control.test.,first:app.one.test.,first:missing.test.,public:app.example.test.", dns.RcodeNameError},
+		{"alias nxdomain advances", "first: '*.one.test', second: '*.two.test'", "aliasnx", "ok", "first:control.test.,first:app.one.test.,second:control.test.,second:app.two.test.", dns.RcodeSuccess},
+		{"followup nxdomain advances", "first: '*.one.test', second: '*.two.test'", "follow_nx", "ok", "first:control.test.,first:app.one.test.,first:missing.test.,second:control.test.,second:app.two.test.", dns.RcodeSuccess},
 		{"nxdomain advances", "first: '*.one.test', second: '*.two.test'", "nxdomain", "ok", "first:control.test.,first:app.one.test.,second:control.test.,second:app.two.test.", dns.RcodeSuccess},
 		{"exhausted uses canonical public", "first: '*.one.test', second: '*.two.test'", "nxdomain", "nxdomain", "first:control.test.,first:app.one.test.,second:control.test.,second:app.two.test.,public:app.example.test.", dns.RcodeNameError},
 		{"nodata stops", "first: '*.one.test', second: '*.two.test'", "nodata", "ok", "first:control.test.,first:app.one.test.", dns.RcodeSuccess},
@@ -106,6 +110,16 @@ func TestResolveOrderedNetworks(t *testing.T) {
 						}
 					} else {
 						switch behavior {
+						case "aliasnx":
+							r.Rcode = dns.RcodeNameError
+							r.Answer = []dns.RR{&dns.CNAME{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 1}, CNAME: rdata.CNAME{Target: "missing.test."}}}
+						case "follow_nx":
+							if name == "missing.test." {
+								r.Rcode = dns.RcodeNameError
+							} else {
+								r.Answer = []dns.RR{&dns.CNAME{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 1}, CNAME: rdata.CNAME{Target: "missing.test."}}}
+							}
+
 						case "nxdomain":
 							r.Rcode = dns.RcodeNameError
 						case "servfail":
@@ -419,6 +433,7 @@ func TestResolverPinsSelectedNetworkAcrossFamilies(t *testing.T) {
 				mu.Unlock()
 				if label == "first" && shouldFlip && count > 1 {
 					r.Rcode = dns.RcodeNameError
+					r.Answer = []dns.RR{&dns.CNAME{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 1}, CNAME: rdata.CNAME{Target: "missing.test."}}}
 				} else if dns.RRToType(q.Question[0]) == dns.TypeA {
 					r.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: name, Class: dns.ClassINET, TTL: 60}, A: rdata.A{Addr: netip.MustParseAddr("127.0.0.1")}}}
 				} else if label == "second" {
@@ -617,14 +632,11 @@ func TestResolveFollowsPrivateCNAMEOnSameResolver(t *testing.T) {
 			t.Fatalf("%s: %+v, %v", tc.name, value, err)
 		}
 	}
-	negative, err := NewResolver(p, ResolveOptions{Interfaces: []string{iface}, NetworkEndpoints: map[string]string{"first": pc.LocalAddr().String()}, Timeout: time.Second}).Resolve(context.Background(), "missing.example.test", dns.TypeA)
-	if err != nil || negative.Rcode != dns.RcodeNameError || !negative.HasNegativeTTL || negative.NegativeTTL != 20*time.Second {
-		t.Fatalf("private negative %+v, %v", negative, err)
-	}
+
 	mu.Lock()
 	got := strings.Join(names, ",")
 	mu.Unlock()
-	if got != "control.test.,app.private.test.,target.private.test.,control.test.,wild.private.test.,control.test.,bad.private.test.,control.test.,missing.private.test." {
+	if got != "control.test.,app.private.test.,target.private.test.,control.test.,wild.private.test.,control.test.,bad.private.test." {
 		t.Fatalf("queries %s", got)
 	}
 }

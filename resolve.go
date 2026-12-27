@@ -181,6 +181,10 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			if e != nil {
 				return result, nil
 			}
+			if code == dns.RcodeNameError && selected == "" {
+				result = Resolution{Name: name, Rcode: dns.RcodeServerFailure}
+				break
+			}
 			result.Rcode = code
 			if source != nil {
 				*source = c.Network
