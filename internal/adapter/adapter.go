@@ -14,21 +14,8 @@ import (
 )
 
 func Lookup(ctx context.Context, server, name, ifaceName string) (netip.Addr, error) {
-	iface, err := net.InterfaceByName(ifaceName)
-	if err != nil {
-		return netip.Addr{}, fmt.Errorf("interface %q: %w", ifaceName, err)
-	}
-	dialer := &net.Dialer{Control: interfaceControl(iface)}
-	conn, err := dialer.DialContext(ctx, "udp4", server)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
-	client := dns.NewClient()
 	m := dnsutil.SetQuestion(new(dns.Msg), name, dns.TypeA)
-	r, _, err := client.ExchangeWithConn(ctx, m, conn)
+	r, err := Exchange(ctx, "udp", server, ifaceName, m)
 	if err != nil {
 		return netip.Addr{}, err
 	}
