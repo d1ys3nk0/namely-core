@@ -147,10 +147,18 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 		f := &lookupFlight{done: make(chan struct{}), cancel: cancel, waiters: 1, key: key}
 		r.flights[key.name] = f
 		r.mu.Unlock()
+		started := r.now()
 		go func() {
 			var source string
 			limit := sourceLease
 			result, err := resolve(call, r.profile, name, qtype, r.options, choice.source, &source, &limit)
+			if err == nil && call.Err() == nil && choice.source != "" && !r.now().Before(choice.expires) {
+				choice = sourceChoice{}
+				source = ""
+				limit = sourceLease
+				started = r.now()
+				result, err = resolve(call, r.profile, name, qtype, r.options, "", &source, &limit)
+			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			defer close(f.done)
@@ -163,6 +171,9 @@ func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Reso
 				return
 			}
 			now := r.now()
+			if elapsed := now.Sub(started); elapsed > 0 {
+				limit -= elapsed
+			}
 			if choice.source == "" && source != "" && limit > 0 {
 				if len(r.choices) >= maxSourceChoices {
 					for k := range r.choices {
