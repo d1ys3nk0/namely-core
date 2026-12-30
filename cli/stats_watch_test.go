@@ -165,7 +165,7 @@ func TestWatchSubprocessStreamsFilteredEvents(t *testing.T) {
 	if err = syscall.SetNonblock(fd, false); err != nil {
 		t.Fatal(err)
 	}
-	blocked := exec.Command(bin, "stats", "watch", "--stats-dir", dir, "--json")
+	blocked := exec.Command(bin, "stats", "--stats-dir", dir, "watch")
 	blocked.Stdout = writeEnd
 	blocked.Stderr = os.Stderr
 	if err = blocked.Start(); err != nil {

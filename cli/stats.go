@@ -116,6 +116,16 @@ func runStats(ctx context.Context, args []string, out, errout io.Writer) int {
 	case "", "top", "domain":
 		return runReport(ctx, *dir, *asJSON, query, command, name, groupBy, out, errout)
 	case "watch":
+		if ctx.Value(processContextKey{}) == true {
+			done := make(chan int, 1)
+			go func() { done <- runWatch(ctx, *dir, *asJSON, query, out, errout) }()
+			select {
+			case code := <-done:
+				return code
+			case <-ctx.Done():
+				return 0
+			}
+		}
 		return runWatch(ctx, *dir, *asJSON, query, out, errout)
 	case "history":
 		return runHistory(ctx, *dir, *asJSON, query, out, errout)

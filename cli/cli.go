@@ -19,6 +19,14 @@ func Run(ctx context.Context, args []string, out, errout io.Writer, version stri
 	return RunWithOptions(ctx, args, out, errout, version, namely.ResolveOptions{})
 }
 
+type processContextKey struct{}
+
+// RunProcess executes a CLI owned by the current process. On watch interruption
+// the process may exit even if its output is blocked.
+func RunProcess(ctx context.Context, args []string, out, errout io.Writer, version string) int {
+	return Run(context.WithValue(ctx, processContextKey{}, true), args, out, errout, version)
+}
+
 // RunWithOptions executes commands with transient resolver options.
 func RunWithOptions(ctx context.Context, args []string, out, errout io.Writer, version string, opts namely.ResolveOptions) int {
 	if len(args) == 0 {

@@ -45,7 +45,8 @@ func runWatch(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, o
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	encoder := json.NewEncoder(out)
+	checked := &historyWriter{Writer: out}
+	encoder := json.NewEncoder(checked)
 	for {
 		batch, err := cursor.Poll(ctx)
 		if err != nil {
@@ -72,7 +73,10 @@ func runWatch(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, o
 					Event         stats.Event `json:"event"`
 				}{1, "event", e})
 			} else {
-				err = printStatsEvent(out, e)
+				err = printStatsEvent(checked, e)
+			}
+			if err == nil {
+				err = checked.err
 			}
 			if err != nil {
 				fmt.Fprintln(errout, "analytics watch:", err)
