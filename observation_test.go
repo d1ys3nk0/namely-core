@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -475,5 +476,107 @@ func TestPolicyObservationsKeepReceiptGenerationAcrossResolverRetries(t *testing
 	}
 	if got := o.Counters(); got != (namely.ObservationCounters{Generation: 5}) {
 		t.Fatalf("new generation counters %+v", got)
+	}
+}
+
+func TestPolicyObservationsAttributeMixedDirectAndListenerFlights(t *testing.T) {
+	iface := loopback(t)
+	for _, owner := range []string{"direct", "listener"} {
+		t.Run(owner+" starts", func(t *testing.T) {
+			var attempts atomic.Int32
+			arrived, finish, stop := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			endpoint := startUpstream(t, true, "127.0.0.1:0", func(_ context.Context, w dns.ResponseWriter, q *dns.Msg) {
+				if attempts.Add(1) == 1 {
+					close(arrived)
+				}
+				select {
+				case <-finish:
+					m := dnsutil.SetReply(q)
+					m.Rcode = dns.RcodeNameError
+					replyWith(w, m)
+				case <-stop:
+				}
+			})
+			defer close(stop)
+			var waitingForJoin atomic.Bool
+			joinEntered := make(chan struct{})
+			clock := func() time.Time {
+				if waitingForJoin.Swap(false) {
+					// The owner cannot finish while the joiner's resolver lock is held.
+					close(joinEntered)
+				}
+				return time.Unix(100, 0)
+			}
+			r := namely.NewResolver(namely.Profile{Version: 1, Resolver: "127.0.0.1"}, namely.ResolveOptions{
+				PublicEndpoint: endpoint, PublicInterface: iface, Clock: clock,
+			})
+			o := namely.NewObserver(4, 9)
+			s := withListener(t, "udp", r, o)
+			const name = "mixed.example.test."
+			type outcome struct {
+				rcode uint16
+				cache string
+				err   error
+			}
+			directReply, listenerReply := make(chan outcome, 1), make(chan outcome, 1)
+			direct := func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				result, diagnostics, err := r.ResolveWithDiagnostics(ctx, name, dns.TypeA)
+				directReply <- outcome{result.Rcode, diagnostics.Cache, err}
+			}
+			listener := func() {
+				m, err := receiveReply("udp", s.Addr(), question(name, dns.TypeA))
+				if err != nil {
+					listenerReply <- outcome{err: err}
+					return
+				}
+				listenerReply <- outcome{rcode: m.Rcode}
+			}
+			start, join := direct, listener
+			wantDirectCache, wantListenerCache := "miss", "joined"
+			if owner == "listener" {
+				start, join = listener, direct
+				wantDirectCache, wantListenerCache = "joined", "miss"
+			}
+			go start()
+			select {
+			case <-arrived:
+			case <-time.After(2 * time.Second):
+				t.Fatal("initiating query did not reach upstream")
+			}
+			waitingForJoin.Store(true)
+			go join()
+			select {
+			case <-joinEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("second query did not enter the resolver")
+			}
+			close(finish)
+			if result := <-directReply; result.err != nil || result.rcode != dns.RcodeNameError || result.cache != wantDirectCache {
+				t.Fatalf("direct reply %+v, want NXDOMAIN and %s", result, wantDirectCache)
+			}
+			if result := <-listenerReply; result.err != nil || result.rcode != dns.RcodeNameError {
+				t.Fatalf("listener reply %+v, want NXDOMAIN", result)
+			}
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("shared work produced %d upstream packets, want one", got)
+			}
+			if owner == "listener" {
+				e := nextObservation(t, o)
+				if e.Kind != namely.ObservationAttempt || e.Generation != 9 || e.Transport != "udp" || e.Network != "public" || !e.Public {
+					t.Fatalf("listener flight produced attempt %+v", e)
+				}
+			}
+			e := nextObservation(t, o)
+			if e.Kind != namely.ObservationClient || e.Generation != 9 || e.Name != "mixed.example.test" || e.Cache != wantListenerCache || e.Result != "nxdomain" || e.Network != "public" || !e.Public {
+				t.Fatalf("mixed shared flight produced client observation %+v", e)
+			}
+			select {
+			case e := <-o.Events():
+				t.Fatalf("shared work produced extra observation %+v", e)
+			default:
+			}
+		})
 	}
 }
