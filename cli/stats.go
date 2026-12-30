@@ -81,13 +81,21 @@ func runStats(ctx context.Context, args []string, out, errout io.Writer) int {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		command, args = args[0], args[1:]
 	}
+	name := ""
+	if command == "domain" && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		name, args = args[0], args[1:]
+	}
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	fs.SetOutput(errout)
 	dir := fs.String("stats-dir", "", "private analytics directory")
 	asJSON := fs.Bool("json", false, "show output as JSON")
 	var query statsQueryFlags
-	if command == "history" {
+	if command == "history" || command == "" || command == "top" || command == "domain" {
 		query.flags(fs)
+	}
+	groupBy := "host"
+	if command == "top" {
+		fs.StringVar(&groupBy, "group-by", "host", "host, domain, route, or network")
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -102,6 +110,8 @@ func runStats(ctx context.Context, args []string, out, errout io.Writer) int {
 		return 2
 	}
 	switch command {
+	case "", "top", "domain":
+		return runReport(ctx, *dir, *asJSON, query, command, name, groupBy, out, errout)
 	case "history":
 		return runHistory(ctx, *dir, *asJSON, query, out, errout)
 	case "status":
@@ -130,7 +140,7 @@ func runStats(ctx context.Context, args []string, out, errout io.Writer) int {
 		}
 		fmt.Fprintln(out, "analytics history cleared")
 	default:
-		fmt.Fprintln(errout, "usage: namely stats <status|clear> --stats-dir DIR")
+		fmt.Fprintln(errout, "usage: namely stats [top|domain|history|status|clear] --stats-dir DIR")
 		return 2
 	}
 	return 0
