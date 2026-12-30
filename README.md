@@ -74,14 +74,45 @@ machine-readable output. Bounds can span gaps. A stale heartbeat or unclean
 exit can leave the final interval unmeasured. SQL write failures and queue
 overflow can lose analytics records while DNS continues to respond.
 
+Inspect activity from another terminal using the same directory:
+
+```sh
+namely stats --stats-dir DIR --since 7d
+namely stats top --stats-dir DIR --group-by domain --limit 20
+namely stats domain example.test --stats-dir DIR --since 24h
+namely stats history --stats-dir DIR --network public --cache miss --limit 50 --json
+namely stats watch --stats-dir DIR --domain example.test --failures --json
+```
+
+Historical reports default to 24 hours. `--since` accepts positive Go durations
+or whole days such as `7d`; `--limit` bounds history and rankings. Filters
+combine: `--domain` matches an exact normalized hostname, `--route` an exact
+route, `--network` is `public`, `none`, or `private:NAME`, and `--cache` is
+`hit`, `miss`, or `joined`. `--failures` selects failed requests. Watch emits
+new events after subscription, and JSON watch emits one object per line.
+Reports identify coverage, gaps and bucket precision; median and p95 are
+estimates from merged latency histograms, not exact per-request percentiles.
+
+Names remain in both events and summaries for their respective retention
+periods. Client addresses, answer addresses, packets and raw errors are not
+retained. Restrict backups as carefully as the store. Clear is logical deletion,
+not forensic erasure. If status shows a degraded writer or known drops, inspect
+the private directory and available capacity; clear or shorten retention only
+when the history can be discarded, or increase the configured budget on the
+next start. Recording retries subsequent batches, but lost records cannot be
+reconstructed. A stale heartbeat or unclean shutdown can leave an unknown gap.
+
 The default retention is 24 hours for events, 30 days for hourly summaries and
 365 days for daily summaries. Override them on `serve` with
 `--stats-retain-events`, `--stats-retain-hourly` and `--stats-retain-daily`.
 Durations must be positive and increasing. They accept Go durations and day
 counts such as `7d`. `--stats-disk-bytes` changes the default 256 MiB SQLite
-budget, including space reserved for rollback. When space runs out, collection
-reports loss and retries subsequent batches. SQLite may reuse space freed by
-retention or clear. An inactive store still enforces expiry when read, and a
+budget, including space reserved for rollback. The writer uses a shared
+2,048-record nonblocking queue for client receipts and upstream attempts, with
+batches of up to 256 records. The SQLite budget covers the database and
+rollback journal; small control files are outside that budget. When space runs
+out, collection reports loss and retries subsequent batches. SQLite may reuse
+space freed by retention or clear. An inactive store still enforces expiry when read, and a
 writer prunes it at startup and periodically.
 
 `namely stats clear --stats-dir DIR` removes the current events, summaries and
@@ -102,6 +133,36 @@ builds the lookup tables from that dataset.
 Run `go test -run '^TestSyntheticPerformance$' -count=1 -v` to measure a loopback UDP fixture with a fixed clock and one A record. The cold sample invalidates resolver state before each of 100 queries; the warm sample repeats the cached query 1,000 times. Allocation probes use `testing.AllocsPerRun` (including invalidation in the cold probe). Results depend on hardware, operating system and load, and are not a production latency or resource guarantee.
 
 A baseline on Darwin arm64, Apple M4 Pro, Go 1.27.5 measured cold p50 191.25 µs and p95 340.833 µs, warm p50 84 ns and p95 125 ns, and 606 cold and 2 warm allocations per operation. The cold sample sent 100 upstream requests and the warm sample sent none. The cold allocation probe sent 101 requests, including its warm-up iteration. This fixture does not measure idle CPU or memory footprint. After diagnostics were added, the same fixture measured cold p50 189.125 µs and p95 290.166 µs, warm p50 83 ns and p95 125 ns, with 608 cold and 2 warm allocations per operation; upstream counts remained 100 cold and zero warm.
+
+Run the analytics qualification fixture with:
+
+```sh
+NAMELY_QUALIFY=1 go test ./internal/stats -run '^TestAnalyticsQualification$' -count=1 -v -timeout 15m
+```
+
+It sends a synthetic loopback trace simultaneously to listeners with collection
+off and on, while reading reports and watch. It runs for approximately eleven
+minutes. `NAMELY_QUALIFY_SMOKE=1` shortens the trace for a smoke check. It is a
+local measurement, not a throughput guarantee; allocation and memory figures
+include the fixture, clients and background work.
+
+On Darwin 15.6.1 arm64, Apple M4 Pro and Go 1.27.5, a run sent 6,000
+queries per side at 10.00/s, then 15,000 per side at 499.94/s. Wire latency
+p50/p95 was 1.170/13.279 ms off and 1.217/13.360 ms on during the normal
+phase; the burst measured 0.380/10.995 ms off and 0.394/10.993 ms on. All
+replies matched the fixture, and all 21,000 client records were committed
+without reported loss, including 103 joined requests. Watch emitted 21,000
+lines and 626 concurrent reports succeeded. The store occupied 4,530,479 bytes;
+the combined process allocated 7.10 GB over the run, used 15.88 MB of heap at
+the final sample and reached a sampled 63,360 KiB RSS. A separate warm UDP
+probe measured 376 allocations per request off and 377 on, including other
+process activity. Listener and writer shutdown took 22 ms.
+
+A separate synthetic 1 MiB budget run returned successful A answers for all
+1,400 requests while recording 128 and reporting 1,272 dropped client records;
+clearing the store restored collection. These figures describe this workload,
+hardware and configuration, not a capacity guarantee. High-cardinality names,
+concurrent readers, storage speed and other traffic can change the limits.
 
 ## Opt-in diagnostics
 
