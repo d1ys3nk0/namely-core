@@ -77,17 +77,18 @@ func diagnosticSource(source string) string {
 	}
 	return source
 }
-func (d *Diagnostics) event(network, cause string) {
-	if d != nil {
-		d.Events = append(d.Events, DiagnosticEvent{Network: diagnosticSource(network), Public: network == publicSource, Cause: cause})
-	}
-}
 
 // A policy label can be tentative in the diagnostic trace (for instance,
 // public fallback before endpoint setup). Analytics records definite selections.
 type lookupDiagnostics struct {
 	Diagnostics
 	selectedForObservation bool
+}
+
+func (d *lookupDiagnostics) event(network, cause string) {
+	if d != nil {
+		d.Events = append(d.Events, DiagnosticEvent{Network: diagnosticSource(network), Public: network == publicSource, Cause: cause})
+	}
 }
 
 func cloneDiagnostics(d lookupDiagnostics) lookupDiagnostics {
