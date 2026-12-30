@@ -20,8 +20,11 @@ func (s Selector) Where() (string, []any, error) {
 	clauses := []string{"kind='client'"}
 	var args []any
 	if s.Domain != "" {
-		name := strings.ToLower(strings.TrimSuffix(s.Domain, "."))
-		if name == "" {
+		name, err := CanonicalHost(s.Domain)
+		if err != nil {
+			return "", nil, err
+		}
+		if name == "" && s.Domain != "." {
 			return "", nil, errors.New("invalid domain")
 		}
 		clauses = append(clauses, "name=?")
@@ -195,4 +198,32 @@ func (e Event) MarshalJSON() ([]byte, error) {
 		Network *string `json:"network"`
 		Cache   *string `json:"cache"`
 	}{event(e), route, network, cache})
+}
+
+// CanonicalHost converts DNS presentation escapes to the stored wire name.
+func CanonicalHost(input string) (string, error) {
+	var b strings.Builder
+	for i := 0; i < len(input); i++ {
+		c := input[i]
+		if c == '.' && i == len(input)-1 {
+			break
+		}
+		if c == '\\' {
+			i++
+			if i == len(input) {
+				return "", errors.New("invalid dangling domain escape")
+			}
+			c = input[i]
+			if i+2 < len(input) && input[i] >= '0' && input[i] <= '9' && input[i+1] >= '0' && input[i+1] <= '9' && input[i+2] >= '0' && input[i+2] <= '9' {
+				n := int(input[i]-'0')*100 + int(input[i+1]-'0')*10 + int(input[i+2]-'0')
+				if n > 255 {
+					return "", errors.New("invalid domain escape")
+				}
+				c = byte(n)
+				i += 2
+			}
+		}
+		b.WriteByte(c)
+	}
+	return strings.ToLower(b.String()), nil
 }

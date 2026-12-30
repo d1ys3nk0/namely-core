@@ -51,7 +51,32 @@ func (q statsQueryFlags) selector() (stats.Selector, error) {
 	_, _, err := s.Where()
 	return s, err
 }
-func runHistory(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, out, errout io.Writer) int {
+
+type historyWriter struct {
+	io.Writer
+	err error
+}
+
+func (w *historyWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	n, err := w.Writer.Write(p)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	w.err = err
+	return n, err
+}
+func runHistory(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, out, errout io.Writer) (code int) {
+	checked := &historyWriter{Writer: out}
+	out = checked
+	defer func() {
+		if checked.err != nil {
+			fmt.Fprintln(errout, "analytics history output:", checked.err)
+			code = 1
+		}
+	}()
 	s, err := q.selector()
 	if err != nil {
 		fmt.Fprintln(errout, err)

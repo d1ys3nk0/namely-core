@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -289,7 +290,7 @@ func TestHistoryRecordsSyntheticListenerRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errout bytes.Buffer
-	code := cli.Run(context.Background(), []string{"stats", "history", "--stats-dir", dir, "--json", "--domain", "SYNTHETIC.EXAMPLE.TEST."}, &out, &errout, "test")
+	code := cli.Run(context.Background(), []string{"stats", "history", "--stats-dir", dir, "--json", "--domain", `\115YNTHETIC.EXAMPLE.TEST.`}, &out, &errout, "test")
 	if code != 0 {
 		t.Fatal(errout.String())
 	}
@@ -298,5 +299,27 @@ func TestHistoryRecordsSyntheticListenerRequest(t *testing.T) {
 	}
 	if err = json.Unmarshal(out.Bytes(), &result); err != nil || len(result.Events) != 1 || result.Events[0].Name != "synthetic.example.test" || result.Events[0].Rcode != dns.RcodeServerFailure {
 		t.Fatalf("%s: %v", out.String(), err)
+	}
+}
+
+type failingHistoryWriter struct{}
+
+func (failingHistoryWriter) Write([]byte) (int, error) { return 0, fmt.Errorf("output unavailable") }
+func TestHistoryHumanOutputFailure(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "stats")
+	w, err := stats.Start(context.Background(), dir, stats.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var errout bytes.Buffer
+	if code := cli.Run(context.Background(), []string{"stats", "history", "--stats-dir", dir}, failingHistoryWriter{}, &errout, "test"); code == 0 || !strings.Contains(errout.String(), "output unavailable") {
+		t.Fatalf("code %d: %s", code, errout.String())
 	}
 }
