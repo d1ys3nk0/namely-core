@@ -68,6 +68,37 @@ func TestReportTraceAcrossRetentionTiers(t *testing.T) {
 	if err != nil || filtered.Metrics.Queries != 2 {
 		t.Fatalf("filter: %+v %v", filtered, err)
 	}
+	// The daily bucket can contribute its entire count when the unrequested
+	// edge is proven empty, including when the input uses a non-UTC zone.
+	edge := day.Add(30 * time.Second).In(time.FixedZone("offset", -4*60*60))
+	partial, err := stats.Summarize(ctx, snap, edge, stats.Selector{}, "", 10)
+	if err != nil || partial.Metrics.Queries != 5 || partial.Partial {
+		t.Fatalf("empty edge: %+v %v", partial, err)
+	}
+	partial, err = stats.Summarize(ctx, snap, day.Add(90*time.Second), stats.Selector{}, "", 10)
+	if err != nil || partial.Metrics.Queries != 3 || !partial.Partial {
+		t.Fatalf("unavailable edge: %+v %v", partial, err)
+	}
+	if _, err = tx.Exec(`UPDATE events SET route='none',result='other',rcode=4`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(`UPDATE rollups SET result='other',rcode=5 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	labels, err := stats.Summarize(ctx, snap, start, stats.Selector{}, "route", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(labels.Groups) != 2 || labels.Groups[0].Key != "none" || labels.Groups[1].Key != "route:none" {
+		t.Fatalf("routes: %+v", labels.Groups)
+	}
+	seen := map[string]bool{}
+	for _, g := range labels.Breakdowns["result"] {
+		seen[g.Key] = true
+	}
+	if !seen["other:4"] || !seen["other:5"] {
+		t.Fatalf("result codes: %+v", labels.Breakdowns["result"])
+	}
 	// A stopped writer leaves a gap within the daily bucket; both recorded
 	// portions still contribute once, while the gap reduces covered time.
 	if _, err = tx.Exec(`DELETE FROM coverage`); err != nil {

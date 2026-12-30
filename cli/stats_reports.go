@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/d1ys3nk0/namely-core/internal/stats"
@@ -22,12 +21,20 @@ func runReport(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, 
 			fmt.Fprintln(errout, "domain requires a hostname")
 			return 2
 		}
-		name = strings.ToLower(strings.TrimSuffix(name, "."))
-		if selector.Domain != "" && strings.ToLower(strings.TrimSuffix(selector.Domain, ".")) != name {
-			fmt.Fprintln(errout, "domain and --domain disagree")
+		canonical, e := stats.CanonicalHost(name)
+		if e != nil {
+			fmt.Fprintln(errout, e)
 			return 2
 		}
+		if selector.Domain != "" {
+			selected, e := stats.CanonicalHost(selector.Domain)
+			if e != nil || selected != canonical {
+				fmt.Fprintln(errout, "domain and --domain disagree")
+				return 2
+			}
+		}
 		selector.Domain = name
+		name = canonical
 	}
 	if command == "top" {
 		switch groupBy {
@@ -41,7 +48,9 @@ func runReport(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, 
 	}
 	now := time.Now().UTC()
 	var report stats.Report
+	var generation uint64
 	err = stats.ReadSnapshot(ctx, dir, now, func(ctx context.Context, s stats.Snapshot) error {
+		generation = s.Generation
 		var e error
 		report, e = stats.Summarize(ctx, s, now.Add(-q.since), selector, groupBy, q.limit)
 		return e
@@ -55,15 +64,30 @@ func runReport(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, 
 		fmt.Fprintln(errout, "analytics status:", err)
 		return 1
 	}
+	if command == "domain" {
+		report.Hostname = name
+	}
+	health := stats.HistoryHealth{State: "unknown", UnknownGap: true}
+	if status.Generation == generation {
+		health = stats.HistoryHealth{State: status.State, DroppedClients: status.KnownDroppedClients, DroppedAttempts: status.KnownDroppedAttempts, Malformed: status.KnownMalformed, LossStart: status.LossStart, LossEnd: status.LossEnd, UnknownGap: status.UnknownGap, UnknownSince: status.UnknownSince, UnknownThrough: status.UnknownThrough}
+	}
 	if asJSON {
 		if err = json.NewEncoder(out).Encode(struct {
 			stats.Report
-			Health stats.Health `json:"health"`
-		}{report, status.Health}); err != nil {
+			Health stats.HistoryHealth `json:"health"`
+		}{report, health}); err != nil {
 			fmt.Fprintln(errout, "analytics report:", err)
 			return 1
 		}
 		return 0
+	}
+	checked := &reportWriter{out: out}
+	out = checked
+	if command == "domain" {
+		fmt.Fprintf(out, "hostname %q\n", report.Hostname)
+	}
+	if command == "top" {
+		fmt.Fprintf(out, "group by %s\n", report.GroupBy)
 	}
 	fmt.Fprintf(out, "requested %s to %s; partial %t\n", report.RequestedStart.Format(time.RFC3339Nano), report.RequestedEnd.Format(time.RFC3339Nano), report.Partial)
 	for _, c := range report.Coverage {
@@ -89,8 +113,38 @@ func runReport(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, 
 			}
 		}
 	}
-	fmt.Fprintf(out, "known dropped clients %d, dropped exchanges %d; unknown gap %t\n", status.DroppedClients, status.DroppedAttempts, status.UnknownGap)
+	fmt.Fprintf(out, "health %s; unknown gap %t\n", health.State, health.UnknownGap)
+	if health.DroppedClients != nil {
+		fmt.Fprintf(out, "known dropped clients %d, dropped exchanges %d\n", *health.DroppedClients, *health.DroppedAttempts)
+	}
+	if health.LossStart != nil && health.LossEnd != nil {
+		fmt.Fprintf(out, "known loss %s to %s\n", health.LossStart.Format(time.RFC3339Nano), health.LossEnd.Format(time.RFC3339Nano))
+	}
+	if health.UnknownSince != nil && health.UnknownThrough != nil {
+		fmt.Fprintf(out, "unknown gap %s to %s\n", health.UnknownSince.Format(time.RFC3339Nano), health.UnknownThrough.Format(time.RFC3339Nano))
+	}
+	if checked.err != nil {
+		fmt.Fprintln(errout, "analytics report:", checked.err)
+		return 1
+	}
 	return 0
+}
+
+type reportWriter struct {
+	out io.Writer
+	err error
+}
+
+func (w *reportWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	n, err := w.out.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	w.err = err
+	return n, err
 }
 func reportFloat(v *float64) string {
 	if v == nil {

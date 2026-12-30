@@ -33,6 +33,8 @@ type ReportGroup struct {
 }
 type Report struct {
 	SchemaVersion  int                      `json:"schema_version"`
+	Hostname       string                   `json:"hostname,omitempty"`
+	GroupBy        string                   `json:"group_by,omitempty"`
 	RequestedStart time.Time                `json:"requested_start_utc"`
 	RequestedEnd   time.Time                `json:"requested_end_utc"`
 	Coverage       []ReportInterval         `json:"coverage"`
@@ -152,7 +154,7 @@ func reportKey(r reportRow, mode string) string {
 		if r.route == "" {
 			return "none"
 		}
-		return r.route
+		return "route:" + r.route
 	case "network":
 		return reportNetwork(r)
 	case "type":
@@ -163,6 +165,9 @@ func reportKey(r reportRow, mode string) string {
 		}
 		return r.cache
 	case "result":
+		if r.result == "other" {
+			return fmt.Sprintf("other:%d", r.rcode)
+		}
 		return r.result
 	}
 	return ""
@@ -196,6 +201,7 @@ func Summarize(ctx context.Context, s Snapshot, since time.Time, f ReportFilter,
 	since = since.UTC()
 	end := s.Now.UTC()
 	out := Report{SchemaVersion: 1, RequestedStart: since, RequestedEnd: end, Coverage: []ReportInterval{}, Gaps: []ReportInterval{}, Timeline: []ReportGroup{}, Groups: []ReportGroup{}, Breakdowns: map[string][]ReportGroup{}}
+	out.GroupBy = group
 	if !since.Before(end) {
 		return out, fmt.Errorf("start must precede end")
 	}

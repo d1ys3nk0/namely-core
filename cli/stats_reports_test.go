@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -34,7 +35,9 @@ func TestReportsThroughCLI(t *testing.T) {
 			t.Fatalf("%v: %d %s", args, code, errout.String())
 		}
 		var report struct {
-			SchemaVersion int `json:"schema_version"`
+			SchemaVersion int    `json:"schema_version"`
+			Hostname      string `json:"hostname"`
+			GroupBy       string `json:"group_by"`
 			Metrics       struct {
 				Queries int `json:"queries"`
 			} `json:"metrics"`
@@ -43,6 +46,35 @@ func TestReportsThroughCLI(t *testing.T) {
 		if err = json.Unmarshal(out.Bytes(), &report); err != nil || report.SchemaVersion != 1 || report.Metrics.Queries != 0 || report.Coverage == nil {
 			t.Fatalf("%v: %s %v", args, out.String(), err)
 		}
+		if len(args) > 1 && args[1] == "domain" && report.Hostname != "example.test" {
+			t.Fatalf("missing hostname: %s", out.String())
+		}
+		if len(args) > 1 && args[1] == "top" && report.GroupBy != "network" {
+			t.Fatalf("missing grouping: %s", out.String())
+		}
+	}
+}
+
+type failedReportWriter struct{}
+
+func (failedReportWriter) Write([]byte) (int, error) { return 0, errors.New("output failed") }
+
+func TestReportOutputError(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "stats")
+	w, err := stats.Start(context.Background(), dir, stats.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var errout bytes.Buffer
+	if code := cli.Run(context.Background(), []string{"stats", "--stats-dir", dir}, failedReportWriter{}, &errout, "test"); code == 0 {
+		t.Fatal("failed output succeeded")
 	}
 }
 
@@ -88,6 +120,15 @@ func TestReportsPopulatedCLI(t *testing.T) {
 	}
 	var report stats.Report
 	if err = json.Unmarshal(out.Bytes(), &report); err != nil || report.Metrics.Queries != 3 || report.Metrics.DistinctHosts != 2 || report.Metrics.Failures != 1 || len(report.Groups) != 2 || report.Groups[0].Key != "a.example.test" {
+		t.Fatalf("%s: %v", out.String(), err)
+	}
+	out.Reset()
+	errout.Reset()
+	code = cli.Run(context.Background(), []string{"stats", "domain", `\097.example.test`, "--stats-dir", dir, "--json", "--domain", "A.EXAMPLE.TEST."}, &out, &errout, "test")
+	if code != 0 {
+		t.Fatalf("%d: %s", code, errout.String())
+	}
+	if err = json.Unmarshal(out.Bytes(), &report); err != nil || report.Hostname != "a.example.test" || report.Metrics.Queries != 2 {
 		t.Fatalf("%s: %v", out.String(), err)
 	}
 }
