@@ -334,3 +334,64 @@ func TestAnalyticsLockedWriterAnswersA(t *testing.T) {
 	}
 	awaitStatus(t, dir, func(s stats.Status) bool { return s.State == "active" && *s.Clients == 1 && s.DroppedClients == 2 })
 }
+
+func TestAnalyticsCapacityAnswersA(t *testing.T) {
+	dir := privatePath(t)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, out dns.ResponseWriter, q *dns.Msg) {
+		m := dnsutil.SetReply(q)
+		m.Answer = []dns.RR{&dns.A{Hdr: dns.Header{Name: q.Question[0].Header().Name, Class: dns.ClassINET, TTL: 60}, A: rdata.A{Addr: netip.MustParseAddr("8.8.8.8")}}}
+		_ = m.Pack()
+		_, _ = io.Copy(out, m)
+	})}
+	go upstream.ListenAndServe()
+	defer upstream.Shutdown(context.Background())
+	w, err := stats.Start(context.Background(), dir, stats.Options{DiskBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	iface := "lo"
+	if runtime.GOOS == "darwin" {
+		iface = "lo0"
+	}
+	s := listen(t, w, namely.ResolveOptions{PublicEndpoint: pc.LocalAddr().String(), PublicInterface: iface})
+	defer s.Close()
+	start := time.Now()
+	for i := 0; i < 1400; i++ {
+		name := fmt.Sprintf("%04d.%s.%s.%s.example.test.", i, strings.Repeat("a", 61), strings.Repeat("b", 61), strings.Repeat("c", 61))
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		reply, e := adapter.Exchange(ctx, "udp", s.Addr(), iface, dnsutil.SetQuestion(new(dns.Msg), name, dns.TypeA))
+		cancel()
+		if e != nil || reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 1 {
+			t.Fatalf("query %d: reply=%v error=%v", i, reply, e)
+		}
+	}
+	st := awaitStatus(t, dir, func(s stats.Status) bool { return s.DroppedClients > 0 && *s.Clients+s.DroppedClients == 1400 })
+	t.Logf("capacity: duration=%s clients=%d dropped_clients=%d dropped_attempts=%d budget=%d", time.Since(start), *st.Clients, st.DroppedClients, st.DroppedAttempts, *st.DiskBytes)
+	var size int64
+	for _, name := range []string{"history.sqlite", "history.sqlite-journal"} {
+		if info, e := os.Stat(filepath.Join(dir, name)); e == nil {
+			size += info.Size()
+		} else if !os.IsNotExist(e) {
+			t.Fatal(e)
+		}
+	}
+	if size > 1<<20 {
+		t.Fatalf("SQLite files exceed budget: %d", size)
+	}
+	t.Logf("capacity SQLite bytes=%d", size)
+	if err := stats.Clear(context.Background(), dir); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	reply, err := adapter.Exchange(ctx, "udp", s.Addr(), iface, dnsutil.SetQuestion(new(dns.Msg), "recovered.example.test.", dns.TypeA))
+	cancel()
+	if err != nil || reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 1 {
+		t.Fatalf("recovery reply=%v error=%v", reply, err)
+	}
+	awaitStatus(t, dir, func(s stats.Status) bool { return *s.Clients == 1 && s.DroppedClients == 0 })
+}
