@@ -673,3 +673,59 @@ func TestStoreStartsPrivateAndReopens(t *testing.T) {
 		t.Fatalf("unexpected status %+v", status)
 	}
 }
+
+func TestOfflineDegradedStatusPreservesKnownLoss(t *testing.T) {
+	dir := privatePath(t)
+	ctx := context.Background()
+	w, err := stats.Start(ctx, dir, stats.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Represent the last successful health publication of an exited writer.
+	health := fmt.Sprintf(`{"generation":1,"state":"degraded","health_updated_utc":%q,"dropped_clients":7,"dropped_attempts":3}`, time.Now().UTC().Format(time.RFC3339Nano))
+	if err := os.WriteFile(filepath.Join(dir, "health.json"), []byte(health), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := stats.ReadStatus(ctx, dir, time.Now())
+	if err != nil || got.State != "stale" || got.Active || !got.UnknownGap || got.DroppedClients != 7 || got.DroppedAttempts != 3 {
+		t.Fatalf("status: %+v %v", got, err)
+	}
+}
+
+func TestCloseContextBoundsWaitAndWriterEventuallyUnlocks(t *testing.T) {
+	dir := privatePath(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	w, err := stats.Start(context.Background(), dir, stats.Options{Clock: func() time.Time {
+		if calls.Add(1) == 2 {
+			close(entered)
+			<-release
+		}
+		return time.Now()
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(4 * time.Second):
+		t.Fatal("writer did not enter stall")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := w.CloseContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("close error: %v", err)
+	}
+	close(release)
+	awaitStatus(t, dir, func(s stats.Status) bool { return !s.Active && s.State == "stopped" })
+}

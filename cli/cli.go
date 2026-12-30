@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	namely "github.com/d1ys3nk0/namely-core"
 	"github.com/d1ys3nk0/namely-core/internal/stats"
@@ -29,6 +30,57 @@ func RunProcess(ctx context.Context, args []string, out, errout io.Writer, versi
 
 // RunWithOptions executes commands with transient resolver options.
 func RunWithOptions(ctx context.Context, args []string, out, errout io.Writer, version string, opts namely.ResolveOptions) int {
+	return runWithOptions(ctx, args, out, errout, version, opts, func(ctx context.Context, path string, opts stats.Options) (analyticsWriter, error) {
+		writer, err := stats.Start(ctx, path, opts)
+		if err != nil {
+			return nil, err
+		}
+		return writer, nil
+	})
+}
+
+type analyticsWriter interface {
+	Observer() *namely.Observer
+	Close() error
+	CloseContext(context.Context) error
+}
+
+type analyticsStarter func(context.Context, string, stats.Options) (analyticsWriter, error)
+
+func startAnalytics(parent context.Context, path string, opts stats.Options, start analyticsStarter) (analyticsWriter, error) {
+	ctx, cancel := context.WithTimeout(parent, time.Second)
+	defer cancel()
+	type result struct {
+		writer analyticsWriter
+		err    error
+	}
+	ready := make(chan result)
+	go func() {
+		writer, err := start(ctx, path, opts)
+		select {
+		case ready <- result{writer, err}:
+			// The receiver owns the writer after the handoff.
+		case <-ctx.Done():
+			if writer != nil {
+				_ = writer.Close()
+			}
+		}
+	}()
+	select {
+	case r := <-ready:
+		if err := ctx.Err(); err != nil {
+			if r.writer != nil {
+				go r.writer.Close()
+			}
+			return nil, fmt.Errorf("startup abandoned (%w); check the analytics directory and restart serve to record", err)
+		}
+		return r.writer, r.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("startup abandoned (%w); check the analytics directory and restart serve to record", ctx.Err())
+	}
+}
+
+func runWithOptions(ctx context.Context, args []string, out, errout io.Writer, version string, opts namely.ResolveOptions, start analyticsStarter) int {
 	if len(args) == 0 {
 		fmt.Fprintln(errout, "usage: namely <validate|lookup|serve|stats|version>")
 		return 2
@@ -112,12 +164,14 @@ func RunWithOptions(ctx context.Context, args []string, out, errout io.Writer, v
 		}
 		var observer *namely.Observer
 		if analytics.path != "" {
-			writer, err := stats.Start(ctx, analytics.path, analytics.options)
+			writer, err := startAnalytics(ctx, analytics.path, analytics.options, start)
 			if err != nil {
 				fmt.Fprintln(errout, "analytics unavailable:", err)
 			} else {
 				defer func() {
-					if writer.Close() != nil {
+					shutdown, cancel := context.WithTimeout(context.Background(), time.Second)
+					defer cancel()
+					if writer.CloseContext(shutdown) != nil {
 						fmt.Fprintln(errout, "analytics stopped with an incomplete final flush")
 					}
 				}()

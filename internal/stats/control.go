@@ -187,7 +187,7 @@ FROM coverage WHERE end_ns>=?`, !offline, snap.DayCutoff.UnixNano()).Scan(&first
 		status.State = "unknown"
 		status.noteUnknown(status.GenerationStart, now.UTC())
 	}
-	if status.State == "active" && offline || !offline && (status.Updated == nil || now.Sub(*status.Updated) > 3*time.Second) {
+	if (status.State == "active" || status.State == "degraded") && offline || !offline && (status.Updated == nil || now.Sub(*status.Updated) > 3*time.Second) {
 		status.State = "stale"
 		status.noteUnknown(status.Updated, now.UTC())
 	}

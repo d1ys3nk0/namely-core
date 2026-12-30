@@ -60,7 +60,11 @@ Version 1 YAML is validated strictly; unsupported versions and unknown fields fa
 
 ## Local DNS analytics
 
-Collection is off by default. To enable it on Darwin or Linux, start
+Collection is off by default. Serve allows one second for analytics startup. If
+startup times out, DNS starts without recording and emits a diagnostic. Retry
+collection by restarting serve after checking the analytics directory. At shutdown,
+serve waits up to one second for the final analytics flush and reports if it is
+incomplete. To enable it on Darwin or Linux, start
 `namely serve --config profile.yml --stats-dir DIR`. Use a dedicated local
 directory with a real, existing parent path. On macOS, use `/private/var` for
 paths under `/var`. Namely creates the final directory with mode 0700, requires

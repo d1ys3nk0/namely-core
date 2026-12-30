@@ -68,6 +68,9 @@ type Writer struct {
 }
 
 func Start(ctx context.Context, path string, opts Options) (*Writer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
@@ -84,6 +87,9 @@ func Start(ctx context.Context, path string, opts Options) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	lock, acquired, err := tryLock(dir, writerFile, true)
 	if err != nil {
 		return nil, err
@@ -92,7 +98,14 @@ func Start(ctx context.Context, path string, opts Options) (*Writer, error) {
 		return nil, errors.New("analytics directory already has an active writer")
 	}
 	w := &Writer{dir: dir, lock: lock, opts: opts, stop: make(chan struct{}), done: make(chan struct{})}
-	if err := w.initialize(ctx); err != nil {
+	err = ctx.Err()
+	if err == nil {
+		err = w.initialize(ctx)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
 		if w.db != nil {
 			_ = w.db.Close()
 		}
@@ -173,9 +186,15 @@ VALUES (1,1,?,?,?,?,?)`, now.UnixNano(), w.opts.Retention.Events, w.opts.Retenti
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	if err := parent.Err(); err != nil {
+		return err
+	}
 	w.pruned = now
 	w.observer = namely.NewObserver(queueCapacity, s.generation)
 	previous, _ := readHealth(w.dir)
+	if err := parent.Err(); err != nil {
+		return err
+	}
 	w.adopt(s.generation, now)
 	if info.Size() != 0 && previous.Generation == s.generation {
 		w.health.Malformed = previous.Malformed
@@ -204,9 +223,19 @@ func (w *Writer) Observer() *namely.Observer { return w.observer }
 // Close requests a bounded final flush and waits for database and lock closure.
 // Call it once, after shutting down the policy listeners.
 func (w *Writer) Close() error {
+	return w.CloseContext(context.Background())
+}
+
+// CloseContext requests the final flush and bounds the caller's wait.
+// The writer retains ownership until cleanup finishes. Call it once.
+func (w *Writer) CloseContext(ctx context.Context) error {
 	close(w.stop)
-	<-w.done
-	return w.closeErr
+	select {
+	case <-w.done:
+		return w.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (w *Writer) run() {
