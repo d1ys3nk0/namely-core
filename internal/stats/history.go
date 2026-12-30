@@ -79,7 +79,20 @@ type CoverageInterval struct {
 	End   time.Time `json:"end_utc"`
 	Clean bool      `json:"clean"`
 }
+type HistoryHealth struct {
+	State           string     `json:"state"`
+	DroppedClients  *uint64    `json:"dropped_clients"`
+	DroppedAttempts *uint64    `json:"dropped_attempts"`
+	Malformed       *uint64    `json:"malformed"`
+	LossStart       *time.Time `json:"loss_start_utc"`
+	LossEnd         *time.Time `json:"loss_end_utc"`
+	UnknownGap      bool       `json:"unknown_gap"`
+	UnknownSince    *time.Time `json:"unknown_since_utc"`
+	UnknownThrough  *time.Time `json:"unknown_through_utc"`
+}
+
 type History struct {
+	Health         HistoryHealth      `json:"health"`
 	SchemaVersion  int                `json:"schema_version"`
 	RequestedSince time.Time          `json:"requested_since_utc"`
 	AvailableSince time.Time          `json:"available_since_utc"`
@@ -99,7 +112,9 @@ func ReadHistory(ctx context.Context, path string, now time.Time, since time.Dur
 	if err != nil {
 		return h, err
 	}
+	var generation uint64
 	err = ReadSnapshot(ctx, path, now, func(ctx context.Context, s Snapshot) error {
+		generation = s.Generation
 		h.Until = s.Now
 		h.RequestedSince = s.Now.Add(-since)
 		h.AvailableSince = h.RequestedSince
@@ -146,7 +161,19 @@ func ReadHistory(ctx context.Context, path string, now time.Time, since time.Dur
 		}
 		return rows.Err()
 	})
-	return h, err
+	if err != nil {
+		return h, err
+	}
+	status, err := ReadStatus(ctx, path, now)
+	if err != nil {
+		return h, err
+	}
+	if status.Generation != generation {
+		h.Health = HistoryHealth{State: "unknown", UnknownGap: true}
+	} else {
+		h.Health = HistoryHealth{State: status.State, DroppedClients: status.KnownDroppedClients, DroppedAttempts: status.KnownDroppedAttempts, Malformed: status.KnownMalformed, LossStart: status.LossStart, LossEnd: status.LossEnd, UnknownGap: status.UnknownGap, UnknownSince: status.UnknownSince, UnknownThrough: status.UnknownThrough}
+	}
+	return h, nil
 }
 
 // MarshalJSON preserves unavailable labels as null without losing public identity.

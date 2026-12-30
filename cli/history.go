@@ -70,6 +70,16 @@ func runHistory(ctx context.Context, dir string, asJSON bool, q statsQueryFlags,
 		return 0
 	}
 	fmt.Fprintf(out, "requested since %s; available since %s; until %s; precision %s; truncated %t\n", h.RequestedSince.Format(time.RFC3339Nano), h.AvailableSince.Format(time.RFC3339Nano), h.Until.Format(time.RFC3339Nano), h.Precision, h.Truncated)
+	fmt.Fprintf(out, "health %s; unknown gap %t\n", strconv.QuoteToASCII(h.Health.State), h.Health.UnknownGap)
+	if h.Health.DroppedClients != nil {
+		fmt.Fprintf(out, "known dropped clients %d, exchanges %d, malformed %d\n", *h.Health.DroppedClients, *h.Health.DroppedAttempts, *h.Health.Malformed)
+	}
+	if h.Health.LossStart != nil && h.Health.LossEnd != nil {
+		fmt.Fprintf(out, "known loss %s to %s\n", h.Health.LossStart.Format(time.RFC3339Nano), h.Health.LossEnd.Format(time.RFC3339Nano))
+	}
+	if h.Health.UnknownSince != nil && h.Health.UnknownThrough != nil {
+		fmt.Fprintf(out, "unknown gap %s to %s\n", h.Health.UnknownSince.Format(time.RFC3339Nano), h.Health.UnknownThrough.Format(time.RFC3339Nano))
+	}
 	for _, c := range h.Coverage {
 		fmt.Fprintf(out, "coverage %s to %s clean=%t\n", c.Start.Format(time.RFC3339Nano), c.End.Format(time.RFC3339Nano), c.Clean)
 	}
