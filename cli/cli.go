@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	namely "github.com/d1ys3nk0/namely-core"
+	"github.com/d1ys3nk0/namely-core/internal/stats"
 )
 
 // Run executes a portable command. version identifies the embedding executable.
@@ -21,18 +22,25 @@ func Run(ctx context.Context, args []string, out, errout io.Writer, version stri
 // RunWithOptions executes commands with transient resolver options.
 func RunWithOptions(ctx context.Context, args []string, out, errout io.Writer, version string, opts namely.ResolveOptions) int {
 	if len(args) == 0 {
-		fmt.Fprintln(errout, "usage: namely <validate|lookup|serve|version>")
+		fmt.Fprintln(errout, "usage: namely <validate|lookup|serve|stats|version>")
 		return 2
 	}
 	if args[0] == "version" {
 		fmt.Fprintf(out, "executable %s\ncore %s\n", version, coreVersion())
 		return 0
 	}
+	if args[0] == "stats" {
+		return runStats(ctx, args[1:], out, errout)
+	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(errout)
 	config := fs.String("config", "", "profile path")
 	address := fs.String("listen", "127.0.0.1:5353", "listener address")
 	qtype := fs.String("type", "A", "A or AAAA")
+	var analytics serveStats
+	if args[0] == "serve" {
+		analytics.flags(fs)
+	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -90,14 +98,32 @@ func RunWithOptions(ctx context.Context, args []string, out, errout io.Writer, v
 		if fs.NArg() != 0 {
 			return 2
 		}
+		if err := analytics.validate(); err != nil {
+			fmt.Fprintln(errout, err)
+			return 2
+		}
+		var observer *namely.Observer
+		if analytics.path != "" {
+			writer, err := stats.Start(ctx, analytics.path, analytics.options)
+			if err != nil {
+				fmt.Fprintln(errout, "analytics unavailable:", err)
+			} else {
+				defer func() {
+					if writer.Close() != nil {
+						fmt.Fprintln(errout, "analytics stopped with an incomplete final flush")
+					}
+				}()
+				observer = writer.Observer()
+			}
+		}
 		resolver := namely.NewResolver(p, opts)
-		udp, err := namely.ListenResolver("udp", *address, resolver)
+		udp, err := namely.ListenResolverWithObserver("udp", *address, resolver, observer)
 		if err != nil {
 			fmt.Fprintln(errout, err)
 			return 1
 		}
 		defer udp.Close()
-		tcp, err := namely.ListenResolver("tcp", udp.Addr(), resolver)
+		tcp, err := namely.ListenResolverWithObserver("tcp", udp.Addr(), resolver, observer)
 		if err != nil {
 			fmt.Fprintln(errout, err)
 			return 1

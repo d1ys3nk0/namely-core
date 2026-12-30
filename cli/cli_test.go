@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,94 @@ import (
 
 	"github.com/d1ys3nk0/namely-core/cli"
 )
+
+func TestPortableServeAnalyticsOptInAndFaultContinuity(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("analytics store is supported on Darwin and Linux")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := filepath.Join(dir, "profile.yml")
+	if err := os.WriteFile(profile, []byte("version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	query := func(args ...string) int {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ready := make(chan string, 1)
+		var stderr bytes.Buffer
+		done := make(chan int, 1)
+		go func() {
+			argv := append([]string{"serve", "--config", profile, "--listen", "127.0.0.1:0"}, args...)
+			done <- cli.Run(ctx, argv, lineWriter(ready), &stderr, "test")
+		}()
+		select {
+		case line := <-ready:
+			addr := strings.TrimSpace(strings.TrimPrefix(line, "listening "))
+			lookup, stop := context.WithTimeout(ctx, time.Second)
+			defer stop()
+			iface := "lo"
+			if runtime.GOOS == "darwin" {
+				iface = "lo0"
+			}
+			got, err := adapter.Exchange(lookup, "tcp", addr, iface, dnsutil.SetQuestion(new(dns.Msg), "query.example.test.", dns.TypeTXT))
+			if err != nil || got.Rcode != dns.RcodeServerFailure {
+				t.Fatalf("DNS response: %+v %v", got, err)
+			}
+		case code := <-done:
+			t.Fatalf("serve exited before readiness: %d %s", code, &stderr)
+		case <-time.After(4 * time.Second):
+			t.Fatal("serve did not report readiness")
+		}
+		cancel()
+		code := <-done
+		if code != 0 {
+			t.Fatalf("serve shutdown: %d %s", code, &stderr)
+		}
+		if strings.Contains(stderr.String(), "query.example.test") {
+			t.Fatalf("DNS name in analytics diagnostic: %s", &stderr)
+		}
+		return stderr.Len()
+	}
+	query()
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 1 || files[0].Name() != "profile.yml" {
+		t.Fatalf("files with collection off: %v %v", files, err)
+	}
+	statsPath := filepath.Join(dir, "analytics")
+	query("--stats-dir", statsPath, "--stats-retain-events", "30m", "--stats-retain-hourly", "2d", "--stats-retain-daily", "3d")
+	var out, errout bytes.Buffer
+	if code := cli.Run(context.Background(), []string{"stats", "status", "--stats-dir", statsPath, "--json"}, &out, &errout, "test"); code != 0 {
+		t.Fatalf("status: %d %s", code, &errout)
+	}
+	var status struct {
+		Clients uint64 `json:"committed_clients"`
+		State   string `json:"state"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &status); err != nil || status.Clients != 1 || status.State != "stopped" {
+		t.Fatalf("status: %s %v", &out, err)
+	}
+	if code := cli.Run(context.Background(), []string{"stats", "--stats-dir", statsPath, "clear"}, &out, &errout, "test"); code != 0 {
+		t.Fatalf("clear: %d %s", code, &errout)
+	}
+	if err := os.Chmod(statsPath, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(statsPath, 0700) })
+	if query("--stats-dir", statsPath) == 0 {
+		t.Fatal("expected write access diagnostic without an interruption to DNS")
+	}
+}
+
+type lineWriter chan string
+
+func (w lineWriter) Write(data []byte) (int, error) {
+	w <- string(data)
+	return len(data), nil
+}
 
 func TestVersion(t *testing.T) {
 	var out, errout bytes.Buffer

@@ -58,6 +58,45 @@ An embedding executable can call `cli.Run` with its own version string, or `cli.
 
 Version 1 YAML is validated strictly; unsupported versions and unknown fields fail validation. CLI syntax, output, and Go APIs are experimental and do not yet promise backwards compatibility. The server synthesizes answers under the requested name, clears authenticated-data assertions, and emits negative TTL metadata when available. It does not validate DNSSEC.
 
+## Local DNS analytics
+
+Collection is off by default. To enable it on Darwin or Linux, start
+`namely serve --config profile.yml --stats-dir DIR`. Use a dedicated local
+directory with a real, existing parent path. On macOS, use `/private/var` for
+paths under `/var`. Namely creates the final directory with mode 0700, requires
+owner-only store files with mode 0600, and allows one writer per store. The
+database and summaries contain DNS names. Choose a directory accessible only
+to the account running the listener.
+
+`namely stats status --stats-dir DIR` shows writer health, retention, committed
+client and exchange totals, coverage bounds and known losses. Add `--json` for
+machine-readable output. Bounds can span gaps. A stale heartbeat or unclean
+exit can leave the final interval unmeasured. SQL write failures and queue
+overflow can lose analytics records while DNS continues to respond.
+
+The default retention is 24 hours for events, 30 days for hourly summaries and
+365 days for daily summaries. Override them on `serve` with
+`--stats-retain-events`, `--stats-retain-hourly` and `--stats-retain-daily`.
+Durations must be positive and increasing. They accept Go durations and day
+counts such as `7d`. `--stats-disk-bytes` changes the default 256 MiB SQLite
+budget, including space reserved for rollback. When space runs out, collection
+reports loss and retries subsequent batches. SQLite may reuse space freed by
+retention or clear. An inactive store still enforces expiry when read, and a
+writer prunes it at startup and periodically.
+
+`namely stats clear --stats-dir DIR` removes the current events, summaries and
+counters and keeps the configured retention. A successful clear coordinates
+with any active writer before returning. Clear provides logical deletion.
+Starting `serve` without `--stats-dir` stops collection and keeps the existing
+store available for local inspection.
+
+The CLI uses `modernc.org/sqlite` v1.64.0, a pure-Go driver with BSD 3-Clause
+and upstream SQLite notices. The compiled Public Suffix List data comes from
+[publicsuffix/list at d6c92f1](https://github.com/publicsuffix/list/blob/d6c92f1bbb7433e5db7b8405c25d4035fb8ff376/public_suffix_list.dat)
+under [MPL 2.0](https://github.com/publicsuffix/list/blob/d6c92f1bbb7433e5db7b8405c25d4035fb8ff376/LICENSE). The
+[x/net generator](https://github.com/golang/net/blob/v0.63.0/publicsuffix/gen.go)
+builds the lookup tables from that dataset.
+
 ## Synthetic performance fixture
 
 Run `go test -run '^TestSyntheticPerformance$' -count=1 -v` to measure a loopback UDP fixture with a fixed clock and one A record. The cold sample invalidates resolver state before each of 100 queries; the warm sample repeats the cached query 1,000 times. Allocation probes use `testing.AllocsPerRun` (including invalidation in the cold probe). Results depend on hardware, operating system and load, and are not a production latency or resource guarantee.
