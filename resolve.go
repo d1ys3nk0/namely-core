@@ -82,7 +82,15 @@ func (d *Diagnostics) event(network, cause string) {
 		d.Events = append(d.Events, DiagnosticEvent{Network: diagnosticSource(network), Public: network == publicSource, Cause: cause})
 	}
 }
-func cloneDiagnostics(d Diagnostics) Diagnostics {
+
+// A policy label can be tentative in the diagnostic trace (for instance,
+// public fallback before endpoint setup). Analytics records definite selections.
+type lookupDiagnostics struct {
+	Diagnostics
+	selectedForObservation bool
+}
+
+func cloneDiagnostics(d lookupDiagnostics) lookupDiagnostics {
 	d.Events = append([]DiagnosticEvent(nil), d.Events...)
 	return d
 }
@@ -117,7 +125,7 @@ type lookupFlight struct {
 	key         cacheKey
 	generation  uint64
 	result      Resolution
-	diagnostics Diagnostics
+	diagnostics lookupDiagnostics
 	err         error
 }
 
@@ -175,17 +183,17 @@ func cloneResolution(v Resolution) Resolution {
 
 // Resolve keeps address families on the same selected source during its lease.
 func (r *Resolver) Resolve(ctx context.Context, name string, qtype uint16) (Resolution, error) {
-	return r.resolveWithDiagnostics(ctx, name, qtype, nil)
+	return r.resolveWithDiagnostics(ctx, name, qtype, nil, observationReceipt{})
 }
 
 // ResolveWithDiagnostics returns an ephemeral explanation for this request. It does not retain a query history.
 func (r *Resolver) ResolveWithDiagnostics(ctx context.Context, name string, qtype uint16) (Resolution, Diagnostics, error) {
-	var d Diagnostics
-	result, err := r.resolveWithDiagnostics(ctx, name, qtype, &d)
-	return result, d, err
+	var d lookupDiagnostics
+	result, err := r.resolveWithDiagnostics(ctx, name, qtype, &d, observationReceipt{})
+	return result, d.Diagnostics, err
 }
 
-func (r *Resolver) resolveWithDiagnostics(ctx context.Context, name string, qtype uint16, out *Diagnostics) (Resolution, error) {
+func (r *Resolver) resolveWithDiagnostics(ctx context.Context, name string, qtype uint16, out *lookupDiagnostics, receipt observationReceipt) (Resolution, error) {
 	key := cacheKey{canonical(name), qtype}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -194,7 +202,7 @@ func (r *Resolver) resolveWithDiagnostics(ctx context.Context, name string, qtyp
 		r.mu.Lock()
 		now := r.now()
 		if out != nil {
-			*out = Diagnostics{Rule: diagnosticRule(r.profile, name), Cache: "miss"}
+			*out = lookupDiagnostics{Diagnostics: Diagnostics{Rule: diagnosticRule(r.profile, name), Cache: "miss"}}
 		}
 		choice := r.choices[key.name]
 		if !now.Before(choice.expires) {
@@ -206,6 +214,7 @@ func (r *Resolver) resolveWithDiagnostics(ctx context.Context, name string, qtyp
 				value := cloneResolution(entry.result)
 				if out != nil {
 					out.Cache = "hit"
+					out.selectedForObservation = true
 					out.SelectedNetwork = diagnosticSource(choice.source)
 					out.SelectedPublic = choice.source == publicSource
 					out.LeaseRemaining = choice.expires.Sub(now)
@@ -230,6 +239,9 @@ func (r *Resolver) resolveWithDiagnostics(ctx context.Context, name string, qtyp
 		}
 		if f := r.flights[key.name]; f != nil {
 			f.waiters++
+			if f.key == key && out != nil && receipt.observer != nil {
+				out.Cache = "joined"
+			}
 			r.mu.Unlock()
 			select {
 			case <-f.done:
@@ -267,15 +279,15 @@ func (r *Resolver) resolveWithDiagnostics(ctx context.Context, name string, qtyp
 		go func() {
 			var source string
 			limit := sourceLease
-			d := Diagnostics{Rule: diagnosticRule(profile, name), Cache: "miss"}
-			result, err := resolve(call, profile, name, qtype, r.options, choice.source, &source, &limit, &d)
+			d := lookupDiagnostics{Diagnostics: Diagnostics{Rule: diagnosticRule(profile, name), Cache: "miss"}}
+			result, err := resolve(call, profile, name, qtype, r.options, choice.source, &source, &limit, &d, receipt)
 			if err == nil && call.Err() == nil && choice.source != "" && !r.now().Before(choice.expires) {
 				choice = sourceChoice{}
 				source = ""
 				limit = sourceLease
 				started = r.now()
-				d = Diagnostics{Rule: diagnosticRule(profile, name), Cache: "miss"}
-				result, err = resolve(call, profile, name, qtype, r.options, "", &source, &limit, &d)
+				d = lookupDiagnostics{Diagnostics: Diagnostics{Rule: diagnosticRule(profile, name), Cache: "miss"}}
+				result, err = resolve(call, profile, name, qtype, r.options, "", &source, &limit, &d, receipt)
 			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
@@ -368,10 +380,10 @@ func (r *Resolver) resolveWithDiagnostics(ctx context.Context, name string, qtyp
 
 // Resolve selects one configured route and resolves an A or AAAA question.
 func Resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions) (Resolution, error) {
-	return resolve(ctx, p, name, qtype, opts, "", nil, nil, nil)
+	return resolve(ctx, p, name, qtype, opts, "", nil, nil, nil, observationReceipt{})
 }
 
-func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions, selected string, source *string, limit *time.Duration, diag *Diagnostics) (Resolution, error) {
+func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts ResolveOptions, selected string, source *string, limit *time.Duration, diag *lookupDiagnostics, receipt observationReceipt) (Resolution, error) {
 	candidates, err := p.MatchRoute(name)
 	if err != nil {
 		return Resolution{}, err
@@ -445,10 +457,11 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		if len(eligible) == 0 {
 			diag.event(n.Name, "interface_unavailable")
 		}
+		attempt := receipt.attempts(n.Name)
 		for _, iface := range eligible {
 			query := dnsutil.SetQuestion(new(dns.Msg), c.Target+".", qtype)
 			call, cancel := context.WithTimeout(ctx, timeout)
-			reply, confirmed, e := exchangeNetwork(call, n, endpoint, iface, query)
+			reply, confirmed, e := exchangeNetworkObserved(call, n, endpoint, iface, query, attempt)
 			callErr := call.Err()
 			cancel()
 			if !confirmed {
@@ -463,6 +476,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 				continue
 			}
 			if diag != nil {
+				diag.selectedForObservation = true
 				diag.SelectedNetwork = n.Name
 				diag.SelectedPublic = false
 			}
@@ -483,7 +497,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			follow := func(target string) (*dns.Msg, error) {
 				call, cancel := context.WithTimeout(ctx, timeout)
 				defer cancel()
-				reply, err := adapter.Exchange(call, "udp", endpoint, iface, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype))
+				reply, err := adapter.ExchangeObserved(call, "udp", endpoint, iface, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype), attempt)
 				if err != nil {
 					cause := "upstream_error"
 					var ne net.Error
@@ -557,6 +571,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 		} else if len(candidates) > 0 {
 			diag.event(publicSource, "fallback")
 		}
+		diag.selectedForObservation = false
 		diag.SelectedNetwork = "public"
 		diag.SelectedPublic = true
 	}
@@ -565,6 +580,7 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 	defer cancel()
 	var reply *dns.Msg
 	var follow func(string) (*dns.Msg, error)
+	attempt := receipt.attempts(publicSource)
 	if strings.HasPrefix(p.Resolver, "https://") {
 		bootstrap := opts.PublicBootstrap
 		if bootstrap == "" {
@@ -584,10 +600,13 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			return result, e
 		}
 		defer d.Close()
-		follow = func(target string) (*dns.Msg, error) {
-			return d.Exchange(call, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype))
+		if diag != nil {
+			diag.selectedForObservation = true
 		}
-		reply, err = d.Exchange(call, query)
+		follow = func(target string) (*dns.Msg, error) {
+			return d.ExchangeObserved(call, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype), attempt)
+		}
+		reply, err = d.ExchangeObserved(call, query, attempt)
 	} else {
 		ip, _ := netip.ParseAddr(p.Resolver)
 		endpoint := net.JoinHostPort(ip.String(), "53")
@@ -612,10 +631,13 @@ func resolve(ctx context.Context, p Profile, name string, qtype uint16, opts Res
 			}
 			iface = i.Name
 		}
-		follow = func(target string) (*dns.Msg, error) {
-			return adapter.Exchange(call, "udp", endpoint, iface, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype))
+		if diag != nil {
+			diag.selectedForObservation = true
 		}
-		reply, err = adapter.Exchange(call, "udp", endpoint, iface, query)
+		follow = func(target string) (*dns.Msg, error) {
+			return adapter.ExchangeObserved(call, "udp", endpoint, iface, dnsutil.SetQuestion(new(dns.Msg), target+".", qtype), attempt)
+		}
+		reply, err = adapter.ExchangeObserved(call, "udp", endpoint, iface, query, attempt)
 	}
 	if err != nil {
 		cause := "upstream_error"

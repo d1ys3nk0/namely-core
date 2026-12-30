@@ -18,6 +18,11 @@ import (
 
 // Exchange sends a DNS question to a literal resolver on the named interface.
 func Exchange(ctx context.Context, network, endpoint, ifaceName string, q *dns.Msg) (*dns.Msg, error) {
+	return ExchangeObserved(ctx, network, endpoint, ifaceName, q, nil)
+}
+
+// ExchangeObserved calls attempt at each actual transport attempt, including TCP retry.
+func ExchangeObserved(ctx context.Context, network, endpoint, ifaceName string, q *dns.Msg, attempt func(string)) (*dns.Msg, error) {
 	if network != "udp" && network != "tcp" {
 		return nil, fmt.Errorf("unsupported transport %q", network)
 	}
@@ -41,6 +46,9 @@ func Exchange(ctx context.Context, network, endpoint, ifaceName string, q *dns.M
 		family = "4"
 	}
 	exchange := func(network string) (*dns.Msg, error) {
+		if attempt != nil {
+			attempt(network)
+		}
 		conn, err := (&net.Dialer{Control: interfaceControl(iface)}).DialContext(ctx, network+family, endpoint)
 		if err != nil {
 			return nil, err
@@ -98,6 +106,11 @@ func NewDoH(endpoint, bootstrap string, roots *x509.CertPool) (*DoH, error) {
 
 func (d *DoH) Close() { d.transport.CloseIdleConnections() }
 func (d *DoH) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	return d.ExchangeObserved(ctx, q, nil)
+}
+
+// ExchangeObserved calls attempt when the service HTTP request starts.
+func (d *DoH) ExchangeObserved(ctx context.Context, q *dns.Msg, attempt func(string)) (*dns.Msg, error) {
 	if q == nil || len(q.Question) != 1 {
 		return nil, fmt.Errorf("exactly one question required")
 	}
@@ -110,6 +123,9 @@ func (d *DoH) Exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
+	if attempt != nil {
+		attempt("doh")
+	}
 	resp, err := d.client.Do(req)
 	if err != nil {
 		return nil, err

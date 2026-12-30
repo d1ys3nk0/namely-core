@@ -12,6 +12,10 @@ import (
 // exchangeNetwork returns confirmed=false if identity could not be established.
 // Once confirmed, errors and DNS response codes belong to that resolver.
 func exchangeNetwork(ctx context.Context, network Network, endpoint, iface string, question *dns.Msg) (*dns.Msg, bool, error) {
+	return exchangeNetworkObserved(ctx, network, endpoint, iface, question, nil)
+}
+
+func exchangeNetworkObserved(ctx context.Context, network Network, endpoint, iface string, question *dns.Msg, attempt func(string)) (*dns.Msg, bool, error) {
 	host, _, err := net.SplitHostPort(endpoint)
 	if err != nil {
 		return nil, false, err
@@ -32,6 +36,6 @@ func exchangeNetwork(ctx context.Context, network Network, endpoint, iface strin
 	if err != nil {
 		return nil, false, err
 	}
-	reply, err := adapter.Exchange(ctx, "udp", endpoint, iface, question)
+	reply, err := adapter.ExchangeObserved(ctx, "udp", endpoint, iface, question, attempt)
 	return reply, true, err
 }

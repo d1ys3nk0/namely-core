@@ -36,22 +36,61 @@ func (s *PolicyServer) Close() error {
 
 // ListenResolver starts a UDP or TCP listener backed by r. It does not change system DNS.
 func ListenResolver(network, address string, r *Resolver) (*PolicyServer, error) {
+	return ListenResolverWithObserver(network, address, r, nil)
+}
+
+// ListenResolverWithObserver starts a policy listener using the optional shared
+// observer. It does not change system DNS.
+func ListenResolverWithObserver(network, address string, r *Resolver, observer *Observer) (*PolicyServer, error) {
 	if r == nil {
 		return nil, fmt.Errorf("nil resolver")
 	}
 	serverCtx, stop := context.WithCancel(context.Background())
 	srv := &dns.Server{Handler: dns.HandlerFunc(func(ctx context.Context, w dns.ResponseWriter, q *dns.Msg) {
+		receipt := observer.receipt()
+		var started time.Time
+		eligible := eligibleQuestion(q)
+		if observer != nil && eligible {
+			started = time.Now()
+			// Eligible early rejections are diverted here to record their actual
+			// response and write outcome with the library's original wire behavior.
+			if action := dns.DefaultMsgAcceptFunc(q); action != dns.MsgAccept {
+				e := Observation{Name: canonical(q.Question[0].Header().Name), Type: dns.RRToType(q.Question[0])}
+				q.Rcode = uint16(action)
+				q.Authoritative, q.Response, q.Zero = false, true, false
+				q.Options = dns.MsgOptionUnpackQuestion
+				q.Reset()
+				completePolicyReply(w, q, receipt, e, network, started)
+				return
+			}
+		}
 		call, cancel := context.WithCancel(ctx)
 		defer cancel()
 		stopCall := context.AfterFunc(serverCtx, cancel)
 		defer stopCall()
 		m := dnsutil.SetReply(q)
 		m.RecursionAvailable = true
-		if len(q.Question) != 1 || q.Question[0].Header().Class != dns.ClassINET {
+		var e Observation
+		if !eligible {
 			m.Rcode = dns.RcodeFormatError
+			if observer != nil {
+				receipt.generation.malformed.Add(1)
+			}
 		} else {
 			h := q.Question[0].Header()
-			result, err := r.Resolve(call, h.Name, dns.RRToType(q.Question[0]))
+			qtype := dns.RRToType(q.Question[0])
+			var diagnostics lookupDiagnostics
+			var out *lookupDiagnostics
+			if observer != nil {
+				out = &diagnostics
+			}
+			result, err := r.resolveWithDiagnostics(call, h.Name, qtype, out, receipt)
+			if observer != nil {
+				e = Observation{Name: canonical(h.Name), Type: qtype, Route: canonical(diagnostics.Rule), Cache: diagnostics.Cache}
+				if diagnostics.selectedForObservation {
+					e.Network, e.Public = diagnostics.SelectedNetwork, diagnostics.SelectedPublic
+				}
+			}
 			if err != nil {
 				m.Rcode = dns.RcodeServerFailure
 			} else {
@@ -72,10 +111,27 @@ func ListenResolver(network, address string, r *Resolver) (*PolicyServer, error)
 				}
 			}
 		}
-		if m.Pack() == nil {
+		if observer != nil && eligible {
+			completePolicyReply(w, m, receipt, e, network, started)
+		} else if m.Pack() == nil {
 			_, _ = io.Copy(w, m)
 		}
 	})}
+	if observer != nil {
+		srv.MsgInvalidFunc = func(_ *dns.Msg, _ error) {
+			observer.receipt().generation.malformed.Add(1)
+		}
+		srv.MsgAcceptFunc = func(q *dns.Msg) dns.MsgAcceptAction {
+			if !q.Response && eligibleQuestion(q) {
+				return dns.MsgAccept
+			}
+			action := dns.DefaultMsgAcceptFunc(q)
+			if action != dns.MsgIgnore && action != dns.MsgAccept {
+				observer.receipt().generation.malformed.Add(1)
+			}
+			return action
+		}
+	}
 	var actual string
 	switch network {
 	case "udp":
@@ -110,4 +166,22 @@ func ListenResolver(network, address string, r *Resolver) (*PolicyServer, error)
 		stop()
 		return nil, fmt.Errorf("listener stopped before ready")
 	}
+}
+
+func eligibleQuestion(q *dns.Msg) bool {
+	return len(q.Question) == 1 && q.Question[0].Header().Class == dns.ClassINET
+}
+
+func completePolicyReply(w dns.ResponseWriter, m *dns.Msg, receipt observationReceipt, e Observation, network string, started time.Time) {
+	err := m.Pack()
+	prepared := time.Now()
+	e.Elapsed = prepared.Sub(started)
+	e.Kind, e.Transport = ObservationClient, network
+	e.Rcode, e.Result = m.Rcode, observationResult(m)
+	if err == nil {
+		_, err = io.Copy(w, m)
+	}
+	e.Timestamp = time.Now().UTC()
+	e.DeliveryFailed = err != nil
+	receipt.publish(e)
 }
