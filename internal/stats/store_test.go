@@ -179,7 +179,6 @@ func TestClearPreservesReceiptsAfterAcknowledgement(t *testing.T) {
 		t.Fatal(err)
 	}
 	entered, release := make(chan struct{}, 1), make(chan struct{})
-	defer close(release)
 	upstream := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(_ context.Context, out dns.ResponseWriter, q *dns.Msg) {
 		entered <- struct{}{}
 		<-release
@@ -189,6 +188,7 @@ func TestClearPreservesReceiptsAfterAcknowledgement(t *testing.T) {
 	})}
 	go upstream.ListenAndServe()
 	defer func() {
+		close(release)
 		stop, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
 		upstream.Shutdown(stop)
@@ -450,14 +450,142 @@ func TestAnalyticsWriterProcess(t *testing.T) {
 	if dir == "" {
 		return
 	}
-	w, err := stats.Start(context.Background(), dir, stats.Options{})
+	ctx := context.Background()
+	opts := stats.Options{}
+	var waiting chan struct{}
+	if os.Getenv("NAMELY_TEST_PAUSE_WRITER") == "1" {
+		waiting = make(chan struct{})
+		initialized := false
+		opts.Clock = func() time.Time {
+			if initialized {
+				close(waiting)
+				// Pause the real writer before persisting coverage and
+				// publishing health. The fixture controls receipt adoption.
+				select {}
+			}
+			initialized = true
+			return time.Now()
+		}
+	}
+	w, err := stats.Start(ctx, dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := listen(t, w, namely.ResolveOptions{})
+	if waiting != nil {
+		<-waiting
+	}
 	fmt.Fprintln(os.Stdout, s.Addr())
+	if waiting != nil {
+		deadline := time.Now().Add(4 * time.Second)
+		for w.Observer().Counters().Generation == 1 {
+			err := stats.ReadSnapshot(ctx, dir, time.Now(), func(_ context.Context, snapshot stats.Snapshot) error {
+				w.Observer().AdvanceGeneration(snapshot.Generation)
+				return nil
+			})
+			if err != nil || time.Now().After(deadline) {
+				t.Fatalf("wait for next generation: %v", err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		fmt.Fprintln(os.Stdout, "adopted")
+		select {
+		case event := <-w.Observer().Events():
+			if event.Generation != 2 || event.Name != "uncommitted.example.test" {
+				t.Fatalf("unexpected post-clear observation: %+v", event)
+			}
+			fmt.Fprintln(os.Stdout, "receipt accepted")
+		case <-time.After(4 * time.Second):
+			t.Fatal("no post-clear receipt")
+		}
+	}
 	// Remain live until the parent simulates an unclean termination.
 	_, _ = io.Copy(io.Discard, os.Stdin)
+}
+
+func TestClearRecordsUnknownGapWhenWriterDiesBeforeAcknowledgement(t *testing.T) {
+	dir := privatePath(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAnalyticsWriterProcess$")
+	cmd.Env = append(os.Environ(), "NAMELY_TEST_WRITER_DIR="+dir, "NAMELY_TEST_PAUSE_WRITER=1")
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	lines := bufio.NewReader(stdout)
+	readLine := func() string {
+		t.Helper()
+		line, err := lines.ReadString('\n')
+		if err != nil {
+			t.Fatalf("writer fixture: %v, output %q", err, line)
+		}
+		return strings.TrimSpace(line)
+	}
+	addr := readLine()
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		t.Fatalf("writer did not start: %q", addr)
+	}
+	cleared := make(chan error, 1)
+	go func() { cleared <- stats.Clear(ctx, dir) }()
+	if got := readLine(); got != "adopted" {
+		t.Fatalf("writer adoption: %q", got)
+	}
+	receiptStart := time.Now()
+	query(t, addr, "uncommitted.example.test.")
+	if got := readLine(); got != "receipt accepted" {
+		t.Fatalf("writer observation: %q", got)
+	}
+	receiptEnd := time.Now()
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	waited = true
+	if err := <-cleared; err != nil {
+		t.Fatal(err)
+	}
+	checkGap := func() {
+		t.Helper()
+		s, err := stats.ReadStatus(ctx, dir, time.Now())
+		if err != nil || s.State != "stopped" || s.Generation != 2 || *s.Clients != 0 ||
+			!s.UnknownGap || s.UnknownSince == nil || s.UnknownThrough == nil ||
+			s.UnknownSince.After(receiptStart) || s.UnknownThrough.Before(receiptEnd) {
+			t.Fatalf("acknowledgement loss interval: %+v %v", s, err)
+		}
+	}
+	checkGap()
+	w, err := stats.Start(ctx, dir, stats.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkGap()
+	if err := stats.Clear(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	s, err := stats.ReadStatus(ctx, dir, time.Now())
+	if err != nil || s.Generation != 3 || s.UnknownGap {
+		t.Fatalf("offline clear should reset gap metadata: %+v %v", s, err)
+	}
 }
 
 func TestCompetingProcessClearAndUncleanRestart(t *testing.T) {

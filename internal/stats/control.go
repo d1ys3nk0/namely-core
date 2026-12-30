@@ -263,7 +263,14 @@ func Clear(parent context.Context, path string) error {
 			}
 		}
 	}
-	if err := writeHealth(dir, Health{Generation: gen, State: "stopped", Updated: &now}); err != nil {
+	stopped := time.Now().UTC()
+	health := Health{Generation: gen, State: "stopped", Updated: &stopped}
+	if !offline {
+		// The former writer may have accepted new-generation receipts
+		// before exiting without acknowledging that generation.
+		health.noteUnknown(&now, stopped)
+	}
+	if err := writeHealth(dir, health); err != nil {
 		return fmt.Errorf("history removed but could not reset the health record: %w", err)
 	}
 	return nil
