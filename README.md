@@ -2,7 +2,7 @@
 
 Namely Core is an experimental portable DNS runtime. A direct resolver, embedded UDP/TCP listeners and a foreground CLI share its ordered resolution policy without changing system DNS. It is not a production resolver: DNS support is limited to A and AAAA, and complete response validation is not implemented. Its Go API and CLI are experimental and may change without compatibility guarantees.
 
-Run the same commands as CI:
+CI runs the following commands on Linux and cross-builds for Darwin. Run them on macOS as well to exercise the native networking tests:
 
 ```sh
 go build ./...
