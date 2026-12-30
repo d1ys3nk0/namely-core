@@ -93,6 +93,9 @@ func runStats(ctx context.Context, args []string, out, errout io.Writer) int {
 	if command == "history" || command == "" || command == "top" || command == "domain" {
 		query.flags(fs)
 	}
+	if command == "watch" {
+		query.filterFlags(fs)
+	}
 	groupBy := "host"
 	if command == "top" {
 		fs.StringVar(&groupBy, "group-by", "host", "host, domain, route, or network")
@@ -112,6 +115,8 @@ func runStats(ctx context.Context, args []string, out, errout io.Writer) int {
 	switch command {
 	case "", "top", "domain":
 		return runReport(ctx, *dir, *asJSON, query, command, name, groupBy, out, errout)
+	case "watch":
+		return runWatch(ctx, *dir, *asJSON, query, out, errout)
 	case "history":
 		return runHistory(ctx, *dir, *asJSON, query, out, errout)
 	case "status":
@@ -140,7 +145,7 @@ func runStats(ctx context.Context, args []string, out, errout io.Writer) int {
 		}
 		fmt.Fprintln(out, "analytics history cleared")
 	default:
-		fmt.Fprintln(errout, "usage: namely stats [top|domain|history|status|clear] --stats-dir DIR")
+		fmt.Fprintln(errout, "usage: namely stats [top|domain|history|watch|status|clear] --stats-dir DIR")
 		return 2
 	}
 	return 0
