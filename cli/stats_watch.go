@@ -28,6 +28,15 @@ func runWatch(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, o
 		return 1
 	}
 
+	if status.DroppedClients > 0 || status.DroppedAttempts > 0 {
+		fmt.Fprintln(errout, "analytics watch: collection reported dropped records")
+	}
+	if status.UnknownGap {
+		fmt.Fprintln(errout, "analytics watch: collection has an unmeasured gap")
+	}
+	if status.State == "degraded" {
+		fmt.Fprintln(errout, "analytics watch: writer degraded; collection may have gaps")
+	}
 	if !status.Active {
 		fmt.Fprintln(errout, "analytics watch: writer stopped; waiting for restart")
 	}
@@ -52,37 +61,25 @@ func runWatch(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, o
 		if batch.Gap {
 			fmt.Fprintln(errout, "analytics watch: committed events expired or were pruned before delivery")
 		}
-		if len(batch.Events) > 0 {
-			done := make(chan error, 1)
-			go func(events []stats.Event) {
-				for _, e := range events {
-					var writeErr error
-					if asJSON {
-						writeErr = encoder.Encode(struct {
-							SchemaVersion int         `json:"schema_version"`
-							Kind          string      `json:"kind"`
-							Event         stats.Event `json:"event"`
-						}{1, "event", e})
-					} else {
-						writeErr = printStatsEvent(out, e)
-					}
-					if writeErr != nil {
-						done <- writeErr
-						return
-					}
-				}
-				done <- nil
-			}(batch.Events)
-			select {
-			case <-ctx.Done():
+		for _, e := range batch.Events {
+			if ctx.Err() != nil {
 				return 0
-			case err := <-done:
-				if err != nil {
-					fmt.Fprintln(errout, "analytics watch:", err)
-					return 1
-				}
+			}
+			if asJSON {
+				err = encoder.Encode(struct {
+					SchemaVersion int         `json:"schema_version"`
+					Kind          string      `json:"kind"`
+					Event         stats.Event `json:"event"`
+				}{1, "event", e})
+			} else {
+				err = printStatsEvent(out, e)
+			}
+			if err != nil {
+				fmt.Fprintln(errout, "analytics watch:", err)
+				return 1
 			}
 		}
+
 		next, err := stats.ReadStatus(ctx, dir, time.Now())
 		if err != nil {
 			if ctx.Err() != nil {
@@ -104,6 +101,12 @@ func runWatch(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, o
 		}
 		if next.Active && (!status.Active || status.Started != nil && next.Started != nil && !status.Started.Equal(*next.Started)) {
 			fmt.Fprintln(errout, "analytics watch: writer restarted; collection may have gaps")
+		}
+		if next.State == "degraded" && status.State != "degraded" {
+			fmt.Fprintln(errout, "analytics watch: writer degraded; collection may have gaps")
+		}
+		if next.State == "unknown" && status.State != "unknown" {
+			fmt.Fprintln(errout, "analytics watch: writer health unavailable; collection may have gaps")
 		}
 		if next.State == "stale" && status.State != "stale" {
 			fmt.Fprintln(errout, "analytics watch: writer heartbeat is stale; collection may have gaps")

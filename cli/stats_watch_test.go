@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -16,9 +17,21 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	namely "github.com/d1ys3nk0/namely-core"
+	"github.com/d1ys3nk0/namely-core/cli"
 	"github.com/d1ys3nk0/namely-core/internal/adapter"
 	"github.com/d1ys3nk0/namely-core/internal/stats"
 )
+
+type blockedWatchWriter struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (w *blockedWatchWriter) Write(p []byte) (int, error) {
+	close(w.entered)
+	<-w.release
+	return len(p), nil
+}
 
 func TestWatchSubprocessStreamsFilteredEvents(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -190,6 +203,38 @@ func TestWatchSubprocessStreamsFilteredEvents(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("watch blocked on full stdout after interrupt")
+	}
+
+	// Embedders retain ownership of their writer: Run waits for an in-flight
+	// Write and returns only after it has finished.
+	sink := &blockedWatchWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	var diagnostics bytes.Buffer
+	embedded := make(chan int, 1)
+	go func() {
+		embedded <- cli.Run(ctx, []string{"stats", "watch", "--stats-dir", dir, "--json"}, sink, &diagnostics, "test")
+	}()
+	time.Sleep(400 * time.Millisecond)
+	send("embedded.example.test.")
+	select {
+	case <-sink.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("embedded write did not start")
+	}
+	cancel()
+	select {
+	case <-embedded:
+		t.Fatal("Run returned while its writer was blocked")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(sink.release)
+	select {
+	case code := <-embedded:
+		if code != 0 {
+			t.Fatalf("embedded exit %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("embedded Run did not return")
 	}
 
 }
