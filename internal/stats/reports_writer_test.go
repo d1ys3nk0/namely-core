@@ -53,6 +53,9 @@ func TestReportWriterTraceAcrossExpiry(t *testing.T) {
 			if report.Metrics.DistinctHosts != 3 || report.Metrics.HitRate == nil || *report.Metrics.HitRate != 1.0/3.0 || len(report.Groups) != 3 {
 				t.Fatalf("%dh: %+v", tc.hours, report)
 			}
+			if report.Groups[0].Key != "example.co.uk" || report.Groups[1].Key != "node.intranet" || report.Groups[2].Key != "site.github.io" {
+				t.Fatalf("tie order: %+v", report.Groups)
+			}
 			keys := map[string]bool{}
 			for _, g := range report.Groups {
 				keys[g.Key] = true
@@ -63,5 +66,16 @@ func TestReportWriterTraceAcrossExpiry(t *testing.T) {
 				}
 			}
 		}
+	}
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 3, 8, 1, 30, 0, 0, zone)
+	end := time.Date(2026, 3, 8, 3, 30, 0, 0, zone)
+	snap := Snapshot{Tx: tx, Now: end, EventCutoff: end.Add(-24 * time.Hour), HourCutoff: end.Add(-48 * time.Hour), DayCutoff: end.Add(-96 * time.Hour)}
+	r, err := Summarize(ctx, snap, start, Selector{}, "", 10)
+	if err != nil || !r.RequestedStart.Equal(time.Date(2026, 3, 8, 6, 30, 0, 0, time.UTC)) || !r.RequestedEnd.Equal(time.Date(2026, 3, 8, 7, 30, 0, 0, time.UTC)) || len(r.Gaps) != 1 || !r.Gaps[0].Start.Equal(r.RequestedStart) || !r.Gaps[0].End.Equal(r.RequestedEnd) {
+		t.Fatalf("DST window: %+v %v", r, err)
 	}
 }
