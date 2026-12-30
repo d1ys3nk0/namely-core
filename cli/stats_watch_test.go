@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -165,8 +166,13 @@ func TestWatchSubprocessStreamsFilteredEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	fill := make([]byte, 4096)
+	filled := 0
 	for {
-		_, err = syscall.Write(fd, fill)
+		n, writeErr := syscall.Write(fd, fill)
+		if n > 0 {
+			filled += n
+		}
+		err = writeErr
 		if err == syscall.EAGAIN {
 			break
 		}
@@ -215,6 +221,78 @@ func TestWatchSubprocessStreamsFilteredEvents(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("watch blocked on full stdout after interrupt")
+	}
+
+	// Reuse the still-full pipe to prove a slow reader can resume delivery.
+	slow := exec.Command(bin, "stats", "watch", "--stats-dir", dir, "--json", "--domain", "slow.example.test")
+	slow.Stdout = writeEnd
+	slow.Stderr = os.Stderr
+	if err = slow.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if slow.ProcessState == nil {
+			_ = slow.Process.Kill()
+			_ = slow.Wait()
+		}
+	}()
+	time.Sleep(400 * time.Millisecond)
+	before, err := stats.ReadStatus(context.Background(), dir, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	send("slow.example.test.")
+	send("slow.example.test.")
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		st, e := stats.ReadStatus(context.Background(), dir, time.Now())
+		if e == nil && *st.Clients >= *before.Clients+2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("slow events not committed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if _, err = io.CopyN(io.Discard, readEnd, int64(filled)); err != nil {
+		t.Fatal(err)
+	}
+	slowLines := make(chan string, 3)
+	go func() {
+		sc := bufio.NewScanner(readEnd)
+		for sc.Scan() {
+			slowLines <- sc.Text()
+		}
+	}()
+	var previous int64
+	for i := 0; i < 2; i++ {
+		select {
+		case line := <-slowLines:
+			var row struct {
+				Event struct {
+					ID   int64  `json:"id"`
+					Name string `json:"name"`
+				} `json:"event"`
+			}
+			if err := json.Unmarshal([]byte(line), &row); err != nil || row.Event.Name != "slow.example.test" || row.Event.ID <= previous {
+				t.Fatalf("slow stream %q: %v", line, err)
+			}
+			previous = row.Event.ID
+		case <-time.After(3 * time.Second):
+			t.Fatal("slow stream did not resume")
+		}
+	}
+	select {
+	case line := <-slowLines:
+		t.Fatalf("unexpected replay: %s", line)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err = slow.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	if err = slow.Wait(); err != nil {
+		t.Fatal(err)
 	}
 
 	// Embedders retain ownership of their writer: Run waits for an in-flight
