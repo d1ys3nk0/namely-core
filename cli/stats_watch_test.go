@@ -33,6 +33,10 @@ func (w *blockedWatchWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type shortWatchWriter struct{}
+
+func (shortWatchWriter) Write(p []byte) (int, error) { return 0, nil }
+
 func TestWatchSubprocessStreamsFilteredEvents(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -48,7 +52,11 @@ func TestWatchSubprocessStreamsFilteredEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer w.Close()
+	defer func() {
+		if w != nil {
+			_ = w.Close()
+		}
+	}()
 	profile, err := namely.ParseProfile(strings.NewReader("version: 1\nresolver: 127.0.0.1\nnetworks: []\nroutes: []\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +65,11 @@ func TestWatchSubprocessStreamsFilteredEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer server.Close()
+	defer func() {
+		if server != nil {
+			_ = server.Close()
+		}
+	}()
 	send := func(name string) {
 		t.Helper()
 		iface := "lo"
@@ -235,6 +247,159 @@ func TestWatchSubprocessStreamsFilteredEvents(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("embedded Run did not return")
+	}
+
+	shortDone := make(chan int, 1)
+	var shortErr bytes.Buffer
+	shortCtx, shortCancel := context.WithCancel(context.Background())
+	defer shortCancel()
+	go func() {
+		shortDone <- cli.Run(shortCtx, []string{"stats", "watch", "--stats-dir", dir, "--json"}, shortWatchWriter{}, &shortErr, "test")
+	}()
+	time.Sleep(400 * time.Millisecond)
+	send("short.example.test.")
+	select {
+	case code := <-shortDone:
+		if code == 0 || !strings.Contains(shortErr.String(), "short write") {
+			t.Fatalf("short write code=%d diagnostic=%q", code, shortErr.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("short write was not reported")
+	}
+
+	// Follow two formats with identical selectors while delaying the readers.
+	var children []*exec.Cmd
+	streams := make([]<-chan string, 2)
+	diags := make([]<-chan string, 2)
+	for i, format := range []string{"json", "text"} {
+		args := []string{"stats", "watch", "--stats-dir", dir, "--domain", "trace.example.test", "--network", "none", "--failures"}
+		if format == "json" {
+			args = append(args, "--json")
+		}
+		c := exec.Command(bin, args...)
+		out, e := c.StdoutPipe()
+		if e != nil {
+			t.Fatal(e)
+		}
+		er, e := c.StderrPipe()
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = c.Start(); e != nil {
+			t.Fatal(e)
+		}
+		children = append(children, c)
+		lines := make(chan string, 16)
+		errs := make(chan string, 16)
+		streams[i] = lines
+		diags[i] = errs
+		go func() {
+			sc := bufio.NewScanner(out)
+			for sc.Scan() {
+				lines <- sc.Text()
+			}
+		}()
+		go func() {
+			sc := bufio.NewScanner(er)
+			for sc.Scan() {
+				errs <- sc.Text()
+			}
+		}()
+	}
+	defer func() {
+		for _, c := range children {
+			if c.ProcessState == nil {
+				_ = c.Process.Kill()
+				_ = c.Wait()
+			}
+		}
+	}()
+	time.Sleep(400 * time.Millisecond)
+	send("ignore.example.test.")
+	send("trace.example.test.")
+	send("trace.example.test.")
+	time.Sleep(400 * time.Millisecond)
+	readLine := func(ch <-chan string) string {
+		t.Helper()
+		select {
+		case line := <-ch:
+			return line
+		case <-time.After(3 * time.Second):
+			t.Fatal("stream timeout")
+			return ""
+		}
+	}
+	for n, ch := range streams {
+		var previous int64
+		for i := 0; i < 2; i++ {
+			line := readLine(ch)
+			if !strings.Contains(line, "trace.example.test") {
+				t.Fatalf("filtered stream: %s", line)
+			}
+			if n == 0 {
+				var row struct {
+					Event struct {
+						ID int64 `json:"id"`
+					} `json:"event"`
+				}
+				if err := json.Unmarshal([]byte(line), &row); err != nil || row.Event.ID <= previous {
+					t.Fatalf("event order: %s %v", line, err)
+				}
+				previous = row.Event.ID
+			}
+		}
+	}
+	if err := stats.Clear(context.Background(), dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range diags {
+		for {
+			if strings.Contains(readLine(ch), "cleared") {
+				break
+			}
+		}
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server = nil
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w = nil
+	for _, ch := range diags {
+		for {
+			if strings.Contains(readLine(ch), "stopped") {
+				break
+			}
+		}
+	}
+	w, err = stats.Start(context.Background(), dir, stats.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err = namely.ListenResolverWithObserver("udp", "127.0.0.1:0", namely.NewResolver(profile, namely.ResolveOptions{}), w.Observer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range diags {
+		for {
+			if strings.Contains(readLine(ch), "restarted") {
+				break
+			}
+		}
+	}
+	send("trace.example.test.")
+	for _, ch := range streams {
+		if line := readLine(ch); !strings.Contains(line, "trace.example.test") {
+			t.Fatalf("restart stream: %s", line)
+		}
+	}
+	for _, c := range children {
+		_ = c.Process.Signal(os.Interrupt)
+		if err := c.Wait(); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 }
