@@ -23,6 +23,8 @@ import (
 	namely "github.com/d1ys3nk0/namely-core"
 	"github.com/d1ys3nk0/namely-core/internal/adapter"
 	"github.com/d1ys3nk0/namely-core/internal/stats"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func privatePath(t *testing.T) string {
@@ -639,8 +641,18 @@ func TestCompetingProcessClearAndUncleanRestart(t *testing.T) {
 	_ = cmd.Wait()
 	waited = true
 	status, err := stats.ReadStatus(ctx, dir, time.Now())
-	if err != nil || status.State != "stale" || !status.UnknownGap || *status.Clients != 1 {
+	if status.State != "stale" || !status.UnknownGap {
 		t.Fatalf("status after kill: %+v %v", status, err)
+	}
+	if err != nil {
+		// If killed during a transaction, read-only status can report the
+		// crash while the hot journal still awaits a writable restart.
+		var sqliteErr *sqlite.Error
+		if !errors.As(err, &sqliteErr) || sqliteErr.Code() != sqlite3.SQLITE_READONLY_ROLLBACK || status.Clients != nil {
+			t.Fatalf("unexpected partial status after kill: %+v %v", status, err)
+		}
+	} else if status.Clients == nil || *status.Clients != 1 {
+		t.Fatalf("unexpected committed count after kill: %+v", status)
 	}
 	w, err := stats.Start(ctx, dir, stats.Options{})
 	if err != nil {
