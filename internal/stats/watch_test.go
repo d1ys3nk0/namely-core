@@ -2,12 +2,58 @@ package stats_test
 
 import (
 	"context"
+	"database/sql"
+	"net/url"
+	"path/filepath"
 	"testing"
 	"time"
 
 	namely "github.com/d1ys3nk0/namely-core"
 	"github.com/d1ys3nk0/namely-core/internal/stats"
 )
+
+func TestWatchSubscribesAfterTransientDatabaseLock(t *testing.T) {
+	dir := privatePath(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	w, err := stats.Start(ctx, dir, stats.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	u := url.URL{Scheme: "file", Path: filepath.Join(dir, "history.sqlite"), RawQuery: "mode=rw&_txlock=exclusive"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlocked := make(chan error, 1)
+	timer := time.AfterFunc(500*time.Millisecond, func() { unlocked <- tx.Rollback() })
+	defer func() {
+		if timer.Stop() {
+			_ = tx.Rollback()
+		}
+	}()
+
+	cursor, err := stats.StartWatch(ctx, dir, stats.Selector{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-unlocked; err != nil {
+		t.Fatal(err)
+	}
+	batch, err := cursor.Poll(ctx)
+	if err != nil || len(batch.Events) != 0 || batch.Gap {
+		t.Fatalf("new watch: %+v %v", batch, err)
+	}
+}
 
 func TestWatchStartsAfterExistingEvents(t *testing.T) {
 	dir := privatePath(t)

@@ -17,7 +17,7 @@ func runWatch(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, o
 		fmt.Fprintln(errout, err)
 		return 2
 	}
-	status, err := stats.ReadStatus(ctx, dir, time.Now())
+	status, err := stats.ReadWatchStatus(ctx, dir)
 	if err != nil {
 		fmt.Fprintln(errout, "analytics watch:", err)
 		return 1
@@ -84,7 +84,7 @@ func runWatch(ctx context.Context, dir string, asJSON bool, q statsQueryFlags, o
 			}
 		}
 
-		next, err := stats.ReadStatus(ctx, dir, time.Now())
+		next, err := stats.ReadWatchStatus(ctx, dir)
 		if err != nil {
 			if ctx.Err() != nil {
 				return 0

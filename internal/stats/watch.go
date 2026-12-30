@@ -2,7 +2,11 @@ package stats
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type WatchBatch struct {
@@ -21,8 +25,46 @@ type WatchCursor struct {
 	args       []any
 }
 
+// ReadWatchStatus allows brief lock contention while following a live store.
+func ReadWatchStatus(ctx context.Context, path string) (Status, error) {
+	return retryWatchRead(ctx, func(ctx context.Context) (Status, error) {
+		return ReadStatus(ctx, path, time.Now())
+	})
+}
+
+// retryWatchRead tolerates contention between short snapshots and the writer.
+// Permanent errors still end the watch, and retries share one time budget.
+func retryWatchRead[T any](parent context.Context, read func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	for {
+		value, err := read(ctx)
+		if err == nil || ctx.Err() != nil {
+			return value, err
+		}
+		var sqliteErr *sqlite.Error
+		if !errors.Is(err, context.DeadlineExceeded) &&
+			!(errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_BUSY) {
+			return value, err
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return value, err
+		case <-timer.C:
+		}
+	}
+}
+
 // StartWatch establishes the subscription point without replaying old rows.
 func StartWatch(ctx context.Context, path string, selector Selector) (*WatchCursor, error) {
+	return retryWatchRead(ctx, func(ctx context.Context) (*WatchCursor, error) {
+		return startWatch(ctx, path, selector)
+	})
+}
+
+func startWatch(ctx context.Context, path string, selector Selector) (*WatchCursor, error) {
 	where, args, err := selector.Where()
 	if err != nil {
 		return nil, err
@@ -41,6 +83,10 @@ func StartWatch(ctx context.Context, path string, selector Selector) (*WatchCurs
 // Poll reads a bounded batch including exchange rows so that filtering them
 // cannot be mistaken for loss. Expired or pruned rows are reported as a gap.
 func (c *WatchCursor) Poll(ctx context.Context) (WatchBatch, error) {
+	return retryWatchRead(ctx, c.poll)
+}
+
+func (c *WatchCursor) poll(ctx context.Context) (WatchBatch, error) {
 	var b WatchBatch
 	var nextID int64
 	var nextGeneration uint64

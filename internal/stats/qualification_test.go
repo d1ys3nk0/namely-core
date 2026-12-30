@@ -3,6 +3,7 @@ package stats_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -370,7 +371,25 @@ func TestAnalyticsCapacityAnswersA(t *testing.T) {
 			t.Fatalf("query %d: reply=%v error=%v", i, reply, e)
 		}
 	}
-	st := awaitStatus(t, dir, func(s stats.Status) bool { return s.DroppedClients > 0 && *s.Clients+s.DroppedClients == 1400 })
+	// Wait for the bounded writer queue to drain, including batches
+	// that exhaust the write deadline on a loaded race-test runner.
+	ctx, stop := context.WithTimeout(context.Background(), 15*time.Second)
+	defer stop()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	var st stats.Status
+	for {
+		st, err = stats.ReadStatus(ctx, dir, time.Now())
+		if err == nil && st.DroppedClients > 0 && *st.Clients+st.DroppedClients == 1400 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			detail, _ := json.Marshal(st)
+			t.Fatalf("capacity accounting did not reconcile: %s (%v)", detail, err)
+		case <-ticker.C:
+		}
+	}
 	t.Logf("capacity: duration=%s clients=%d dropped_clients=%d dropped_attempts=%d budget=%d", time.Since(start), *st.Clients, st.DroppedClients, st.DroppedAttempts, *st.DiskBytes)
 	var size int64
 	for _, name := range []string{"history.sqlite", "history.sqlite-journal"} {
