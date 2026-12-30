@@ -84,7 +84,11 @@ func runStats(ctx context.Context, args []string, out, errout io.Writer) int {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	fs.SetOutput(errout)
 	dir := fs.String("stats-dir", "", "private analytics directory")
-	asJSON := fs.Bool("json", false, "show status as JSON")
+	asJSON := fs.Bool("json", false, "show output as JSON")
+	var query statsQueryFlags
+	if command == "history" {
+		query.flags(fs)
+	}
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -98,6 +102,8 @@ func runStats(ctx context.Context, args []string, out, errout io.Writer) int {
 		return 2
 	}
 	switch command {
+	case "history":
+		return runHistory(ctx, *dir, *asJSON, query, out, errout)
 	case "status":
 		status, err := stats.ReadStatus(ctx, *dir, time.Now())
 		if status.SchemaVersion != 0 {
